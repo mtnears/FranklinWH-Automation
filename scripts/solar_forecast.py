@@ -63,9 +63,40 @@ logger = logging.getLogger('solar_forecast')
 OPEN_METEO_BASE_URL = "https://api.open-meteo.com/v1/forecast"
 OPEN_METEO_MIN_INTERVAL_SEC = 300   # 5 min between API calls (generous limit)
 OPEN_METEO_SYSTEM_EFFICIENCY = 0.85 # Inverter + wiring + temperature derating
+OPEN_METEO_TIMEOUT_SEC = 10         # per attempt (was 30: a stalled server ate the cycle)
+# Fallback servers. api.open-meteo.com is geo-routed; when the nearest node
+# stalls (Nov 2026: the US node accepted connections then never answered),
+# Open-Meteo's other API servers answer the same /v1/forecast request when
+# addressed as api.open-meteo.com. Their addresses are looked up at run time
+# (no hardcoded IPs) and the certificate is still checked for
+# api.open-meteo.com. Verified 2026-11-17: all four returned the forecast.
+OPEN_METEO_FALLBACK_HOSTS = (
+    'satellite-api.open-meteo.com',
+    'ensemble-api.open-meteo.com',
+    'air-quality-api.open-meteo.com',
+    'archive-api.open-meteo.com',
+)
 
 FORECAST_CACHE_MAX_AGE_MIN = 60         # Re-fetch hourly
 CALIBRATION_MIN_DAYS = 14               # Minimum paired data points
+
+# Learned hourly calibration (v4.7.1). Forecast = Open-Meteo raw x factor per
+# STANDARD-time hour, factor = actual / raw over the last 7 usable days. One
+# step covers the site's level (inverter clipping, soiling, temperature) and
+# its shape (terrain and tree shading), and follows the season as the sun path
+# changes. Replaces weather-score x yesterday factors for Open-Meteo, which
+# counted cloud twice: the raw forecast already includes cloud cover.
+# Backtest Oct 8 - Nov 13 2026, error in solar left from 1 pm to peak:
+# 1.76 -> 1.04 kWh (Oct), 1.35 -> 0.79 (Nov); whole day 3.1 -> 1.4 / 3.2 -> 1.6.
+# 7 days beat 14 in November (the shade edge moves). Standard time, not clock
+# time: at DST changes the clock moves an hour against the sun and the shade.
+# Until 3 usable days exist (new installs) the weather calibration is used.
+SHAPE_WINDOW_DAYS = 7
+SHAPE_LOOKBACK_DAYS = 21                # how far back to look for usable days
+SHAPE_MIN_DAYS = 3                      # fewer usable days -> weather calibration
+SHAPE_MIN_DAY_KWH = 2.0                 # skip near-zero (storm) raw forecast days
+SHAPE_MIN_HOUR_KWH = 0.2                # summed raw kWh needed per hour
+SHAPE_CLAMP = (0.05, 3.0)
 
 # LAST-RESORT fallbacks only (logged when used). Real values come from
 # settings: the battery-charging array and site location in the store.
@@ -119,6 +150,8 @@ class HourlyForecast:
     watts: float
     watt_hours: float
     source: str = 'api'
+    shape: float = 1.0      # learned hourly factor applied (1.0 = none)
+    raw_wh: Optional[float] = None  # provider value before any calibration
 
 
 @dataclass
@@ -132,6 +165,14 @@ class DayForecast:
     weather_score: float = -1.0
     raw_api_kwh: float = 0.0
     fetched_at: Optional[str] = None
+    # Hour N means N:00-N+1:00. Entries cached before v4.7.1 are converted
+    # on load (see from_dict); the field marks files already converted.
+    hour_basis: str = 'start'
+    temp_f: Dict[int, float] = field(default_factory=dict)  # forecast air temp by clock hour
+
+    def mean_temp_f(self, from_hour: int, until_hour: int) -> Optional[float]:
+        v = [t for h, t in self.temp_f.items() if from_hour <= h < until_hour]
+        return sum(v) / len(v) if v else None
 
     def kwh_between(self, from_hour: int, until_hour: int) -> float:
         return sum(h.watt_hours / 1000.0 for h in self.hourly
@@ -149,16 +190,30 @@ class DayForecast:
             'calibration_factor': round(self.calibration_factor, 3),
             'weather_score': round(self.weather_score, 3) if self.weather_score is not None and self.weather_score >= 0 else -1,
             'fetched_at': self.fetched_at,
+            'hour_basis': self.hour_basis,
+            **({'temp_f': {str(h): round(t, 1) for h, t in self.temp_f.items()}} if self.temp_f else {}),
             'hourly': [{'hour': h.hour, 'watts': round(h.watts, 1),
-                        'watt_hours': round(h.watt_hours, 1), 'source': h.source}
+                        'watt_hours': round(h.watt_hours, 1), 'source': h.source,
+                        **({'shape': round(h.shape, 3)} if h.shape != 1.0 else {}),
+                        **({'raw_wh': round(h.raw_wh, 1)} if h.raw_wh is not None else {})}
                        for h in self.hourly],
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> 'DayForecast':
         hourly = [HourlyForecast(h['hour'], h['watts'], h['watt_hours'],
-                                 h.get('source', 'cached'))
+                                 h.get('source', 'cached'), h.get('shape', 1.0),
+                                 h.get('raw_wh'))
                   for h in data.get('hourly', [])]
+        basis = data.get('hour_basis')
+        if basis is None:
+            # Cached before v4.7.1. Open-Meteo entries held the preceding-hour
+            # average under the END hour: move each back one hour. Other
+            # sources (clear-sky) already used start-of-hour.
+            if str(data.get('source', '')).startswith('open_meteo'):
+                hourly = [HourlyForecast(h.hour - 1, h.watts, h.watt_hours, h.source, h.shape, h.raw_wh)
+                          for h in hourly if h.hour >= 1]
+            basis = 'start'
         return cls(
             date=date.fromisoformat(data['date']), hourly=hourly,
             total_kwh=data.get('total_kwh', 0),
@@ -167,6 +222,8 @@ class DayForecast:
             calibration_factor=data.get('calibration_factor', 1.0),
             weather_score=data.get('weather_score') if data.get('weather_score') is not None else -1,
             fetched_at=data.get('fetched_at'),
+            hour_basis=basis,
+            temp_f={int(h): float(t) for h, t in (data.get('temp_f') or {}).items()},
         )
 
 
@@ -292,11 +349,71 @@ class OpenMeteoAPI:
         return (
             f"{OPEN_METEO_BASE_URL}"
             f"?latitude={array.latitude}&longitude={array.longitude}"
-            f"&hourly=global_tilted_irradiance"
+            f"&hourly=global_tilted_irradiance,temperature_2m&temperature_unit=fahrenheit"
             f"&tilt={array.declination}&azimuth={array.azimuth}"
             f"&forecast_days=2"
             f"&timezone=auto"
         )
+
+    @staticmethod
+    def _get_via(ip: str, host: str, path: str) -> dict:
+        """GET https://host/path, but connect to `ip` (SNI, Host header and
+        certificate check all stay `host`)."""
+        import http.client, socket, ssl
+
+        class _Conn(http.client.HTTPSConnection):
+            def connect(self_inner):
+                sock = socket.create_connection((ip, 443), self_inner.timeout)
+                self_inner.sock = self_inner._context.wrap_socket(sock, server_hostname=host)
+
+        conn = _Conn(host, 443, timeout=OPEN_METEO_TIMEOUT_SEC,
+                     context=ssl.create_default_context())
+        try:
+            conn.request('GET', path, headers={'Accept': 'application/json',
+                                               'User-Agent': 'FranklinWH-Automation/4.7'})
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status != 200:
+                raise urllib.error.HTTPError(f"https://{host}{path}", resp.status,
+                                             resp.reason, resp.headers, None)
+            return json.loads(body.decode())
+        finally:
+            conn.close()
+
+    def _get_json(self, url: str) -> dict:
+        """Fetch from api.open-meteo.com; on a timeout, connection failure or
+        5xx, retry through Open-Meteo's other servers. Raises the first error
+        if every server fails."""
+        import socket
+        from urllib.parse import urlsplit
+        req = urllib.request.Request(url)
+        req.add_header('Accept', 'application/json')
+        req.add_header('User-Agent', 'FranklinWH-Automation/4.7')
+        try:
+            with urllib.request.urlopen(req, timeout=OPEN_METEO_TIMEOUT_SEC) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            if e.code < 500:
+                raise          # bad request / rate limit: other servers won't help
+            first = e
+        except Exception as e:  # timeout, TLS stall, connection refused, DNS
+            first = e
+        parts = urlsplit(url)
+        host = parts.hostname
+        path = parts.path + ('?' + parts.query if parts.query else '')
+        for fb in OPEN_METEO_FALLBACK_HOSTS:
+            try:
+                ip = socket.getaddrinfo(fb, 443, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+            except Exception:
+                continue
+            try:
+                data = self._get_via(ip, host, path)
+                logger.warning(f"Open-Meteo: primary failed ({first}); "
+                               f"served by fallback {fb} ({ip})")
+                return data
+            except Exception as e:
+                logger.debug(f"Open-Meteo fallback {fb} ({ip}) failed: {e}")
+        raise first
 
     def fetch(self) -> Optional[Dict[str, DayForecast]]:
         if not HAS_URLLIB or not self.arrays:
@@ -311,6 +428,7 @@ class OpenMeteoAPI:
 
         # Open-Meteo supports one location per call; sum across arrays
         combined_gti: Dict[str, Dict[int, float]] = {}  # date -> {hour: gti_sum}
+        temps: Dict[str, Dict[int, float]] = {}  # date -> {hour: °F}, instantaneous (no shift)
         any_success = False
 
         for array in self.arrays:
@@ -318,13 +436,8 @@ class OpenMeteoAPI:
             logger.info(f"Open-Meteo: {array.name} ({array.kwp}kWp) → {url}")
 
             try:
-                req = urllib.request.Request(url)
-                req.add_header('Accept', 'application/json')
-                req.add_header('User-Agent', 'FranklinWH-Automation/4.1')
-
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    self._last_fetch = datetime.now()
-                    data = json.loads(resp.read().decode())
+                data = self._get_json(url)
+                self._last_fetch = datetime.now()
 
                 if not data or 'hourly' not in data:
                     logger.warning("Open-Meteo: no hourly data in response")
@@ -340,9 +453,25 @@ class OpenMeteoAPI:
 
                 any_success = True
 
+                # Air temperature (instant value at the stamp), first array only:
+                # feeds the engine's peak-need forecast (heating/cooling load).
+                if not temps:
+                    for ts_str, tf in zip(times, hourly.get('temperature_2m', []) or []):
+                        if tf is None:
+                            continue
+                        try:
+                            t0 = datetime.fromisoformat(ts_str)
+                            temps.setdefault(t0.strftime('%Y-%m-%d'), {})[t0.hour] = float(tf)
+                        except (ValueError, TypeError):
+                            continue
+
                 for ts_str, gti in zip(times, gti_values):
                     try:
-                        ts = datetime.fromisoformat(ts_str)
+                        # Open-Meteo radiation is a PRECEDING-hour mean: the
+                        # value stamped 13:00 covers 12:00-13:00. File it under
+                        # the hour it covers (before v4.7.1 the whole forecast
+                        # ran an hour late, overstating late-afternoon solar).
+                        ts = datetime.fromisoformat(ts_str) - timedelta(hours=1)
                         dk = ts.strftime('%Y-%m-%d')
                         h = ts.hour
                         # Convert GTI (W/m²) to estimated watts for this array
@@ -364,14 +493,22 @@ class OpenMeteoAPI:
         # Build DayForecast objects
         forecasts = {}
         now_str = datetime.now().isoformat()
+        today_key = date.today().isoformat()
         for dk in sorted(combined_gti.keys()):
+            # The preceding-hour fix moves the response's first stamp (00:00)
+            # to 23:00 the day before. Never return a past day: it would
+            # overwrite that day's cached forecast, which the learned
+            # calibration needs.
+            if dk < today_key:
+                continue
             hourly = []
             for hour in range(24):
                 watts = combined_gti[dk].get(hour, 0.0)
                 # For hourly data, watts avg over 1 hour = watt_hours
                 hourly.append(HourlyForecast(
                     hour=hour, watts=round(watts, 1),
-                    watt_hours=round(watts, 1), source='api'
+                    watt_hours=round(watts, 1), source='api',
+                    raw_wh=round(watts, 1),
                 ))
 
             dt = datetime.strptime(dk, '%Y-%m-%d').date()
@@ -382,6 +519,7 @@ class OpenMeteoAPI:
                 raw_api_kwh=round(total_kwh, 2),
                 source='open_meteo',
                 fetched_at=now_str,
+                temp_f=temps.get(dk, {}),
             )
 
         today_kwh = forecasts.get(date.today().isoformat(), DayForecast(date=date.today())).total_kwh
@@ -806,13 +944,24 @@ class SolarForecastEngine:
         api_result = self._api.fetch()
         if api_result and today_str in api_result:
             forecast = api_result[today_str]
-            self._apply_calibration(forecast)
+            if self._apply_learned(forecast):
+                self._set_weather_score(forecast)
+            else:
+                self._apply_calibration(forecast)     # new install: not enough history
+            # Later days too (CT plans overnight drains from tomorrow's total)
+            for dk, fc in api_result.items():
+                if dk > today_str:
+                    self._apply_learned(fc)
             self._cache.update(api_result)
             self._save_cache()
             return forecast
 
-        # Return cached even if stale
+        # Return cached even if stale (API down). Re-applying the learned
+        # factors is idempotent (they work from raw_wh), so a day cached by
+        # the previous day's 2-day fetch gets today's factors here.
         if cached:
+            if cached.source.startswith('open_meteo'):
+                self._apply_learned(cached)
             return cached
 
         # Fallback: calibrated clear-sky
@@ -879,6 +1028,157 @@ class SolarForecastEngine:
                 f"Calibration: weather={correction:.3f} × yesterday={yesterday_factor:.3f} "
                 f"= {forecast.calibration_factor:.3f}, total={forecast.total_kwh:.1f}kWh"
             )
+
+    # --- Hourly shape correction (site shading) ---
+
+    @staticmethod
+    def _dst_offset(day: date) -> int:
+        """1 if local clock time is DST on this day, else 0."""
+        import time
+        noon = datetime(day.year, day.month, day.day, 12)
+        return 1 if time.localtime(time.mktime(noon.timetuple())).tm_isdst > 0 else 0
+
+    @staticmethod
+    def _raw_hourly(fc: 'DayForecast') -> Dict[int, float]:
+        """A cached day's provider forecast kWh by start-hour, before calibration.
+
+        Uses raw_wh where stored (v4.7.1+). Older entries are reconstructed:
+        stored value / (shape factor x day calibration factor)."""
+        out: Dict[int, float] = {}
+        cf = fc.calibration_factor if fc.calibration_factor and fc.calibration_factor > 0 else 1.0
+        for h in fc.hourly:
+            if h.raw_wh is not None:
+                kwh = h.raw_wh / 1000.0
+            else:
+                kwh = h.watt_hours / 1000.0
+                if h.shape and h.shape > 0:
+                    kwh /= h.shape
+                kwh /= cf
+            if 0 <= h.hour < 24:
+                out[h.hour] = out.get(h.hour, 0.0) + kwh
+        return out
+
+    def _actual_hourly(self, start: date, end: date) -> Dict[str, Dict[int, float]]:
+        """Actual battery-array production, kWh by day and clock hour.
+
+        Enphase inverter totals where present, else the battery system's own
+        solar reading (system_readings.solar_kw), so non-Enphase installs work.
+        Only hours with at least 6 samples are kept.
+        """
+        import sqlite3
+        out: Dict[str, Dict[int, float]] = {}
+        try:
+            conn = sqlite3.connect(os.path.join(self.cache_dir, 'franklin.db'), timeout=10)
+            lo, hi = start.isoformat(), end.isoformat()
+            # Range on the raw timestamp so the index is used (see yesterday factor)
+            sources = (
+                ("SELECT timestamp, inverter_sum_w / 1000.0 FROM enphase_readings "
+                 "WHERE timestamp >= ? AND timestamp < ?"),
+                ("SELECT timestamp, solar_kw FROM system_readings "
+                 "WHERE timestamp >= ? AND timestamp < ?"),
+            )
+            for sql in sources:
+                acc: Dict[str, Dict[int, list]] = {}
+                try:
+                    for ts, kw in conn.execute(sql, (lo, hi)):
+                        if not ts or len(ts) < 13:
+                            continue
+                        acc.setdefault(ts[:10], {}).setdefault(int(ts[11:13]), []).append(max(0.0, kw or 0.0))
+                except sqlite3.Error:
+                    continue
+                if acc:
+                    for d, hours in acc.items():
+                        out[d] = {h: sum(v) / len(v) for h, v in hours.items() if len(v) >= 6}
+                    break
+            conn.close()
+        except Exception as e:
+            logger.debug(f"Learned calibration: actual query failed: {e}")
+        return out
+
+    def _learned_factors(self, today: date):
+        """Per standard-time hour: actual / raw over recent usable days.
+
+        Returns (factors, level, n_days); factors is {} when there are fewer
+        than SHAPE_MIN_DAYS usable days. `level` (total actual / total raw)
+        covers hours too thin to learn on their own. Cached per run."""
+        key = today.isoformat()
+        memo = getattr(self, '_learned_memo', None)
+        if memo and memo[0] == key:
+            return memo[1]
+        start = today - timedelta(days=SHAPE_LOOKBACK_DAYS)
+        actual = self._actual_hourly(start, today)
+        usable = []
+        d = today - timedelta(days=1)
+        while d >= start and len(usable) < SHAPE_WINDOW_DAYS:
+            ds = d.isoformat()
+            fc = self._cache.get(ds)
+            act = actual.get(ds)
+            # Only the day's own same-day Open-Meteo forecast, and complete actuals
+            if (fc and fc.source.startswith('open_meteo') and (fc.fetched_at or '')[:10] == ds
+                    and act and len(act) >= 20):
+                raw = self._raw_hourly(fc)
+                if sum(raw.values()) >= SHAPE_MIN_DAY_KWH:
+                    usable.append((d, raw, act))
+            d -= timedelta(days=1)
+        result = ({}, 1.0, len(usable))
+        if len(usable) >= SHAPE_MIN_DAYS:
+            factors: Dict[int, float] = {}
+            ta = tp = 0.0
+            for s_ in range(24):
+                a = p = 0.0
+                for day, raw, act in usable:
+                    h = s_ + self._dst_offset(day)
+                    a += act.get(h, 0.0)
+                    p += raw.get(h, 0.0)
+                ta += a
+                tp += p
+                if p >= SHAPE_MIN_HOUR_KWH:
+                    factors[s_] = max(SHAPE_CLAMP[0], min(SHAPE_CLAMP[1], a / p))
+            level = max(SHAPE_CLAMP[0], min(SHAPE_CLAMP[1], ta / tp)) if tp > 0 else 1.0
+            result = (factors, level, len(usable))
+        self._learned_memo = (key, result)
+        return result
+
+    def _apply_learned(self, forecast: 'DayForecast') -> bool:
+        """Set each hour to raw x learned factor. Idempotent (works from raw_wh).
+        Returns False, changing nothing, when there isn't enough history."""
+        try:
+            factors, level, n = self._learned_factors(date.today())
+        except Exception as e:
+            logger.warning(f"Learned calibration skipped: {e}")
+            return False
+        if not factors:
+            logger.info(f"Learned calibration: {n} usable day(s), need {SHAPE_MIN_DAYS} "
+                        f"- using weather calibration")
+            return False
+        off = self._dst_offset(forecast.date)
+        raw_total = 0.0
+        for h in forecast.hourly:
+            base = h.raw_wh if h.raw_wh is not None else h.watt_hours
+            if h.raw_wh is None:
+                h.raw_wh = base
+            raw_total += base
+            f = factors.get(h.hour - off, level)
+            h.watts = base * f
+            h.watt_hours = base * f
+            h.shape = f
+            h.source = 'api+learned'
+        forecast.total_kwh = round(sum(h.watt_hours for h in forecast.hourly) / 1000.0, 2)
+        forecast.raw_api_kwh = round(raw_total / 1000.0, 2)
+        forecast.calibration_factor = round(forecast.total_kwh / forecast.raw_api_kwh, 4) if raw_total > 0 else 1.0
+        shown = {f"{s_ + off:02d}": round(v, 2) for s_, v in sorted(factors.items())}
+        logger.info(f"Learned calibration ({n}d) {forecast.date}: raw {forecast.raw_api_kwh:.1f} -> "
+                    f"{forecast.total_kwh:.1f} kWh, level {level:.2f}, clock-hour factors {shown}")
+        return True
+
+    def _set_weather_score(self, forecast: 'DayForecast'):
+        """Weather score only (confidence input for CT); no production scaling."""
+        try:
+            weather = self._calibration.get_today_weather()
+            if weather:
+                forecast.weather_score = self._calibration.weather_score(weather)
+        except Exception as e:
+            logger.debug(f"Weather score unavailable: {e}")
 
     def _yesterday_correction_factor(self) -> float:
         """Compare yesterday's actual production to yesterday's calibrated forecast.
