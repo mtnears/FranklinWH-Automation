@@ -198,8 +198,9 @@ REGISTRY: List[Entry] = [
        help='Highest SOC solar is allowed to fill the battery to.'),
     _e('engine.taper_ceiling_pct', ('TAPER_CEILING_PCT',), SETTING, 'float', 85.0, 'C',
        category='engine', vmin=50, vmax=100,
-       help='Highest SOC the engine will charge to from the grid. Above this the charge '
-            'rate tapers, so solar is left to finish the fill.'),
+       help='Hard limit for grid (EB) charging, set at the battery\'s charge-rate knee '
+            '(about 90% on FranklinWH aPower). Solar room is already left by the forecast; '
+            'lowering this short-charges cloudy and winter days.'),
     _e('engine.p45_safety_margin_kwh', ('P45_SAFETY_MARGIN_KWH',), SETTING, 'float', 2.0, 'C',
        category='engine', advanced=True, vmin=0, vmax=20,
        help='Extra kWh added to forecast peak demand before accepting partial-peak '

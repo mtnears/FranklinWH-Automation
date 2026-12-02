@@ -340,7 +340,7 @@ As of **v4.6**, the engine's peak window comes from your **rate schedule** (`rat
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `TAPER_CEILING_PCT` | `85` | Grid charging ceiling for non-export systems. Start at 95 and lower by 5 per sunny day until curtailment clears |
+| `TAPER_CEILING_PCT` | `85` | Hard limit for EB grid charging at the battery's charge-rate knee (about 90 on FranklinWH aPower). Not a curtailment knob |
 
 See [CONFIGURATION_REFERENCE.md](docs/CONFIGURATION_REFERENCE.md) for complete details.
 

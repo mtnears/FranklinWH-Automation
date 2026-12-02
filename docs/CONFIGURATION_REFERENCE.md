@@ -308,10 +308,10 @@ For simple two-tier rate plans with one peak window, peak hours can be configure
 | `SAFETY_MARGIN_HOURS` | `0.5` | Extra lead time before peak for Emergency Backup grid charging. EB starts when the time left before peak minus the estimated charge time drops to this margin; higher = starts earlier. Once started, EB runs until `TAPER_CEILING_PCT` or peak |
 | `CHARGING_STRATEGY` | `balanced` | `conservative`, `balanced`, or `aggressive` |
 | `MIN_SOLAR_FOR_WAIT` | `0.5` | Minimum solar kW to delay grid charging |
-| `TAPER_CEILING_PCT` | `85` | Grid charging ceiling for all systems; solar fills above it (see below) |
+| `TAPER_CEILING_PCT` | `85` | Hard limit for EB grid charging at the battery's charge-rate knee (about 90 on FranklinWH aPower). Not a solar-room knob (see below) |
 | `CT_SC_COMMIT_MARGIN_PCT` | `3.0` | How close projection must come to target before Self-Consumption commits in Continuous Target Tracking. Lower values force the engine to grid-charge harder on small-solar / cloudy days; higher values commit to SC earlier. Added in v4.3.1 to fix under-target peak entry on small-solar systems |
 
-**Taper ceiling tuning (`TAPER_CEILING_PCT`):** On non-export systems, battery charge rate tapers at high SOC, which means solar production that exceeds the reduced charge rate gets curtailed (wasted). By capping grid charging below the taper knee, the engine leaves room for solar to fill during peak production hours. Start at 95 and check your curtailment data after each sunny day. Lower by 5 until curtailment drops to near zero. Typical sweet spot is 75-90 depending on your battery size and solar output. As of v4.6.2 the ceiling also applies to export systems: grid-charging to full just displaces solar that then exports at a low NEM 3 value, so export users should tune it the same way.
+**Taper ceiling tuning (`TAPER_CEILING_PCT`):** Set this to your battery's charge-rate knee, the SOC where Emergency Backup charging slows sharply. On FranklinWH aPower, EB charges at about 15 kW up to about 89% and about 4.7 kW from 90%, so 90 fits. The engine already leaves room for solar: the EB target is `TARGET_SOC` minus today's forecast solar to the battery, and this ceiling only applies when that target is higher. Don't lower it to fight curtailment. EB rarely runs on the sunny days when curtailment happens, so a low value only short-charges cloudy and winter days, and the battery runs out before peak ends. The ceiling applies to export and non-export systems alike.
 
 ---
 
@@ -527,7 +527,8 @@ docker exec -w /app/scripts franklin-automation python3 -c "from config import V
 | Battery charges during peak | Wrong peak hours | Verify your `rate_schedule.json` peak window; check Settings → Configuration Health for a peak-window `CONFIG CONFLICT` (#26) |
 | Settings tab shows stale values | Store not refreshed after an `.env` edit | Re-run `migrate_v46.py` to refresh the config store |
 | Battery not ready for peak | Charge rate too high | Re-test your charge rate, lower by 10-20% |
-| Charges too early (wastes solar) | Taper ceiling too high | Lower `TAPER_CEILING_PCT` by 5 until curtailment clears |
+| Charges too early (wastes solar) | Afternoon solar forecast too low, or EB firing hours before peak | Check the forecast against actual production; don't lower `TAPER_CEILING_PCT` for this |
+| Battery runs out before peak ends after an EB day | `TAPER_CEILING_PCT` below the charge-rate knee | Raise it to the knee (about 90 on aPower) |
 | Wrong mode after peak | Wrong `HOME_MODE` | Set to `tou` or `self_consumption` to match your setup |
 | Forecast shows wrong kWh | Wrong array params | Check `FORECAST_HOUSE_TILT`, `AZIMUTH`, `KWP` |
 | No weather calibration | Missing weather config | Set `WEATHER_ENABLED=true` with WU station and API key |
