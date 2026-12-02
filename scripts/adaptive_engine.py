@@ -66,6 +66,25 @@ DEFAULT_MIN_SOC_TRIGGER = 50.0
 # Curtailment tracking: SOC threshold above which to log curtailment
 CURTAILMENT_SOC_THRESHOLD = 95.0
 
+# Peak-need forecast (v4.7.1). kWh the house will draw during the next peak:
+# the last PEAK_NEED_DAYS evenings' actual peak-window load, each adjusted for
+# the temperature difference to tonight's forecast (heating below
+# PEAK_NEED_HEAT_BELOW_F, cooling above PEAK_NEED_COOL_ABOVE_F, about 0.5 kWh
+# per degree on Ken's site, Feb-Nov 2026 data). Recent evenings rather than a
+# whole-year temperature match: the same outdoor temperature costs more in a
+# cold-soaked November house than in spring. Backtest Oct 15 - Nov 18 2026:
+# the old flat estimate (24 h average load x peak hours, ~13 kWh) covered 20%
+# of evenings; recent+temp+3 kWh with charging up to 100% cut peak grid use
+# 17.5 -> 9.2 kWh over 35 days, charging past the knee on 12 of them.
+PEAK_NEED_DAYS = 7
+PEAK_NEED_MIN_DAYS = 4
+PEAK_NEED_TEMP_SLOPE = 0.5          # kWh per °F of heating or cooling demand
+PEAK_NEED_HEAT_BELOW_F = 62.0
+PEAK_NEED_COOL_ABOVE_F = 72.0
+PEAK_NEED_MARGIN_KWH = 3.0          # spread of evening load at a given temperature
+NEED_CHARGE_MAX_PCT = 100.0         # EB may charge past the taper knee up to this
+EB_ABOVE_KNEE_KW = 4.5              # charge rate above the knee (aPower 2: ~4.7 kW)
+
 # Minimum solar (kW) to consider "producing"
 MIN_SOLAR_PRODUCING_KW = 0.1
 
@@ -81,13 +100,13 @@ OVERNIGHT_DRAIN_SOLAR_THRESHOLD_KW = 0.3   # kW below which solar is considered 
 # Daytime solar headroom — REPLACED by continuous target tracking in v4.1.
 # Retained only for P5 safety net (curtailment at 95%+).
 
-# Taper-aware ceiling — hard cap on grid charging target SOC.
-# Above this SOC, battery charge rate tapers significantly on Franklin systems,
-# causing solar curtailment on non-export systems. Grid charging above the taper
-# knee wastes time at reduced rate when solar could fill the same space more
-# efficiently during peak production hours.
-# Adjustable: lower if observing curtailment above 80%, raise if peak discharge
-# consistently needs more headroom. Setting: engine.taper_ceiling_pct (env TAPER_CEILING_PCT).
+# Taper ceiling — hard cap on the EB grid-charge target, at the battery's
+# charge-rate knee (FranklinWH aPower: ~15 kW flat to ~89%, ~4.7 kW from 90%).
+# Solar room is NOT this setting's job: the plan ceiling is already
+# TARGET_SOC minus forecast solar-to-battery, and the grid leg is
+# min(plan ceiling, taper ceiling). A value below the knee short-charges
+# low-solar days (Nov 2026: 7 of 15 days ran out before peak ended at 75).
+# Setting: engine.taper_ceiling_pct (env TAPER_CEILING_PCT).
 def taper_ceiling_pct() -> float:
     """Runtime read (v4.7): store or env through the settings accessor."""
     return float(settings.raw('TAPER_CEILING_PCT', '85'))
@@ -747,8 +766,15 @@ class AdaptiveEngine:
                 return pp_decision
 
         # --- Priority 5: Solar Curtailment Prevention ---
+        # Only when solar exceeds the home load: that surplus is what a full
+        # battery would curtail, and SC lets the home use it first. With solar
+        # below load nothing can be curtailed, and SC just drains the battery
+        # at whatever rate is in force (2026-11-18 12:30: 0.1 kW solar against
+        # a 4-8 kW load pulled 95% -> 88% before a storm, off-peak).
+        home_load = state.home_load_kw or 0.0
         if (state.soc_percent >= CURTAILMENT_SOC_THRESHOLD
-                and state.solar_kw > MIN_SOLAR_PRODUCING_KW):
+                and state.solar_kw > MIN_SOLAR_PRODUCING_KW
+                and state.solar_kw > home_load):
             curtailed = self._track_curtailment(state)
             return self._decide(
                 state, "self_consumption",
@@ -1202,7 +1228,9 @@ class AdaptiveEngine:
         avg_load_kw = sum(self._hourly_load_kw) / 24.0
         peak_duration = state.peak_duration_hours if state.peak_duration_hours > 0 else 3.0
         hours_to_peak = self._resolve_hours_to_next_peak(state)
-        peak_need_kwh = avg_load_kw * peak_duration
+        peak_need_kwh = self._forecast_peak_demand(state)   # v4.7.1 (was avg_load_kw * peak_duration)
+        if peak_need_kwh <= 0:
+            peak_need_kwh = avg_load_kw * peak_duration
         peak_need_pct = peak_need_kwh / battery_kwh * 100.0
 
         # Solar refill credit: forecast solar landing in battery before peak
@@ -1295,6 +1323,24 @@ class AdaptiveEngine:
         if above_target:
             drain_pct = soc - target_soc
             metrics['ct_drain_pct'] = round(drain_pct, 1)
+
+            # Today's peak comes before the next solar day: peak discharge makes
+            # the room, so draining now only spends charge (often EB grid charge
+            # bought at the cheap rate) that peak needs. Seen 2026-11-16 14:45:
+            # EB finished at 91%, solar had faded below the producing threshold,
+            # CT switched to the next day's forecast and drained toward 80%
+            # before peak. Pre-dawn drains (solar window not started) and
+            # after-peak drains (next peak is tomorrow) are unaffected.
+            if forecast_source == 'forecast_tomorrow' and not state.is_peak:
+                next_peak = self.rates.next_peak_start(state.timestamp)
+                if (next_peak is not None
+                        and next_peak.date() == state.timestamp.date()
+                        and now_hour >= solar_ramp_hour):
+                    logger.info(
+                        f"CT: SOC {soc:.0f}% > target {target_soc:.0f}% from the next "
+                        f"solar day's forecast, but today's peak ({next_peak:%H:%M}) "
+                        f"comes first — no pre-peak drain")
+                    return None
 
             # Case A: Solar is producing and exceeds home load.
             # SC is ideal — solar powers home, surplus trickles to battery slowly,
@@ -1617,8 +1663,107 @@ class AdaptiveEngine:
             action="switch_to_tou", metrics=metrics,
         )
 
+    @staticmethod
+    def _temp_demand_index(t: Optional[float]) -> Optional[float]:
+        """Degrees of heating or cooling demand (0 in the mild band)."""
+        if t is None:
+            return None
+        return max(0.0, PEAK_NEED_HEAT_BELOW_F - t) + max(0.0, t - PEAK_NEED_COOL_ABOVE_F)
+
+    def _peak_need(self, state: SystemState) -> Optional[dict]:
+        """Forecast kWh the house draws in the next peak window.
+
+        Returns {'base', 'need' (base + margin), 'days', 'temp_f', 'source'},
+        or None when there isn't enough history (callers fall back to the
+        learned hourly profile). Cached per peak window."""
+        peak_start = self.rates.next_peak_start(state.timestamp)
+        if peak_start is None:
+            return None
+        peak_end = self.rates.next_peak_end(state.timestamp)
+        if peak_end is None or peak_end <= peak_start:
+            dur = state.peak_duration_hours if state.peak_duration_hours > 0 else 3.0
+            peak_end = peak_start + timedelta(hours=dur)
+        key = (peak_start.isoformat(), peak_end.isoformat())
+        memo = getattr(self, '_need_memo', None)
+        if memo and memo[0] == key:
+            return memo[1]
+        h0 = peak_start.hour
+        h1 = peak_end.hour + (1 if peak_end.minute else 0)
+        window_h = (peak_end - peak_start).total_seconds() / 3600.0
+        result = None
+        try:
+            conn = self._db_conn()
+            lo = (peak_start - timedelta(days=PEAK_NEED_DAYS + 7)).strftime('%Y-%m-%d')
+            hi = peak_start.strftime('%Y-%m-%d')
+            loads = {}
+            prev = None
+            for ts, kw in conn.execute(
+                    "SELECT timestamp, home_load_kw FROM system_readings "
+                    "WHERE timestamp >= ? AND timestamp < ? ORDER BY timestamp", (lo, hi)):
+                if prev and prev[0][:10] == ts[:10] and h0 <= int(prev[0][11:13]) < h1:
+                    dt = (datetime.fromisoformat(ts[:19]) - datetime.fromisoformat(prev[0][:19])).total_seconds() / 3600.0
+                    if 0 < dt < 0.25:
+                        acc = loads.setdefault(ts[:10], [0.0, 0.0])
+                        acc[0] += max(0.0, prev[1] or 0.0) * dt
+                        acc[1] += dt
+                prev = (ts, kw)
+            temps = {}
+            try:
+                for d, t in conn.execute(
+                        "SELECT substr(timestamp,1,10), avg(temp_f) FROM weather_observations "
+                        "WHERE timestamp >= ? AND timestamp < ? "
+                        "AND CAST(substr(timestamp,12,2) AS INTEGER) >= ? "
+                        "AND CAST(substr(timestamp,12,2) AS INTEGER) < ? GROUP BY 1",
+                        (lo, hi, h0, h1)):
+                    if t is not None:
+                        temps[d] = float(t)
+            except Exception:
+                pass
+            conn.close()
+            cache = getattr(self.forecast_engine, '_cache', None) or {}
+            for d in loads:      # no station: the day's cached forecast temperature
+                if d not in temps and d in cache and getattr(cache[d], 'temp_f', None):
+                    t = cache[d].mean_temp_f(h0, h1)
+                    if t is not None:
+                        temps[d] = t
+            days = sorted(d for d, (kwh, hrs) in loads.items() if hrs >= 0.9 * window_h)[-PEAK_NEED_DAYS:]
+            if len(days) >= PEAK_NEED_MIN_DAYS:
+                t_today = None
+                fc = cache.get(peak_start.strftime('%Y-%m-%d'))
+                if fc is not None and getattr(fc, 'temp_f', None):
+                    t_today = fc.mean_temp_f(h0, h1)
+                i_today = self._temp_demand_index(t_today)
+                adj = []
+                for d in days:
+                    kwh, hrs = loads[d]
+                    v = kwh * window_h / hrs
+                    i_d = self._temp_demand_index(temps.get(d))
+                    if i_today is not None and i_d is not None:
+                        v += PEAK_NEED_TEMP_SLOPE * (i_today - i_d)
+                    adj.append(max(0.0, v))
+                base = sum(adj) / len(adj)
+                result = {'base': base, 'need': base + PEAK_NEED_MARGIN_KWH, 'days': len(days),
+                          'temp_f': t_today,
+                          'source': 'recent+temp' if i_today is not None else 'recent'}
+        except Exception as e:
+            logger.debug(f"Peak need forecast unavailable: {e}")
+        self._need_memo = (key, result)
+        return result
+
     def _forecast_peak_demand(self, state: SystemState) -> float:
         """Estimate kWh battery draw during the upcoming peak window.
+
+        v4.7.1: recent evenings adjusted for tonight's temperature
+        (_peak_need, base value without margin) when there is history;
+        otherwise the learned hourly profile below.
+"""
+        need = self._peak_need(state)
+        if need is not None:
+            return need['base']
+        return self._forecast_peak_demand_profile(state)
+
+    def _forecast_peak_demand_profile(self, state: SystemState) -> float:
+        """Estimate kWh battery draw during the upcoming peak window (profile).
 
         Walks hour-by-hour across the next peak window summing the learned
         hourly load profile. Does not currently subtract expected solar
@@ -1770,6 +1915,22 @@ class AdaptiveEngine:
             capped_target_kwh = battery_kwh * ceiling_pct / 100.0
             gap_kwh = max(0, capped_target_kwh - plan.current_kwh - plan.forecast_to_battery_kwh)
 
+        # Peak need past the knee (v4.7.1): when the forecast evening load
+        # won't fit between the reserve and the knee, grid-charge further
+        # (slower above the knee, so EB starts earlier; see charge time).
+        need = self._peak_need(state)
+        need_raised = False
+        if need is not None:
+            battery_kwh = self._battery_kwh()
+            reserve = self._backup_reserve_pct(state)
+            solar_pct = plan.forecast_to_battery_kwh / battery_kwh * 100.0
+            need_soc = reserve + need['need'] / battery_kwh * 100.0
+            grid_need_pct = min(NEED_CHARGE_MAX_PCT, need_soc - solar_pct)
+            if grid_need_pct > max(ceiling_pct, taper_cap):
+                ceiling_pct = grid_need_pct
+                gap_kwh = max(0.0, battery_kwh * ceiling_pct / 100.0 - plan.current_kwh)
+                need_raised = True
+
         metrics = {
             'current_kwh': plan.current_kwh,
             'target_kwh': plan.target_kwh,
@@ -1785,10 +1946,19 @@ class AdaptiveEngine:
             # EB exit target for the scheduler's between-cycle watch (v4.6.3)
             'eb_target_pct': round(ceiling_pct, 1),
         }
+        if need is not None:
+            metrics['peak_need_kwh'] = round(need['need'], 1)
+            metrics['peak_need_base_kwh'] = round(need['base'], 1)
+            if need.get('temp_f') is not None:
+                metrics['peak_temp_f'] = round(need['temp_f'], 0)
 
         # Log suffix: plan.recommendation states the UNCAPPED ceiling, which
         # contradicts the capped target in the same line — replace it when capped.
-        if ceiling_capped:
+        if need_raised:
+            tf = f", {need['temp_f']:.0f}°F" if need.get('temp_f') is not None else ""
+            rec = (f"Peak need {need['need']:.1f} kWh ({need['source']}{tf}) → grid charge to "
+                   f"{ceiling_pct:.0f}%, past the {taper_cap:.0f}% knee.")
+        elif ceiling_capped:
             rec = (f"Plan ceiling {plan.morning_ceiling_pct:.0f}% capped to taper "
                    f"{ceiling_pct:.0f}%; solar fills above.")
         else:
@@ -1802,6 +1972,14 @@ class AdaptiveEngine:
         # never reached its ceiling. On completion return TOU, not SC: the
         # charge is held for peak, where P4 takes over.
         if state.current_mode == 'emergency_backup':
+            if (need_raised and state.soc_percent >= taper_cap
+                    and self._eb_charge_timing(state, hours_to_peak)['past_deadline']):
+                return self._decide(
+                    state, "time_of_use",
+                    f"EB stopped at {state.soc_percent:.0f}%: cheap window over, not charging "
+                    f"past the knee at a higher rate (target {ceiling_pct:.0f}%) — TOU holds for peak",
+                    confidence=0.9, priority=7, action="switch_to_tou", metrics=metrics,
+                )
             if state.soc_percent < ceiling_pct:
                 return self._decide(
                     state, "emergency_backup",
@@ -1819,7 +1997,7 @@ class AdaptiveEngine:
         if gap_kwh <= 0:
             return self._decide(
                 state, "time_of_use",
-                f"Solar surplus: {rec}",
+                f"{'At peak-need target' if need_raised else 'Solar surplus'}: {rec}",
                 confidence=0.85 if plan.forecast_source.startswith('forecast_solar') else 0.7,
                 priority=7, action="switch_to_tou", metrics=metrics,
             )
@@ -1827,7 +2005,7 @@ class AdaptiveEngine:
         if gap_kwh < 1.0:
             return self._decide(
                 state, "time_of_use",
-                f"Tiny gap ({gap_kwh:.1f} kWh) — solar/natural will cover. {rec}",
+                f"Small gap ({gap_kwh:.1f} kWh, after forecast solar) — not worth an EB start. {rec}",
                 confidence=0.8, priority=7, action="switch_to_tou", metrics=metrics,
             )
 
@@ -2160,8 +2338,10 @@ class AdaptiveEngine:
         rate = self._eb_charge_rate_kw(state)
         if rate:
             battery_kwh = self._battery_kwh()
-            kwh = max(0.0, target_pct - state.soc_percent) / 100.0 * battery_kwh
-            return kwh / rate
+            knee = taper_ceiling_pct()
+            below = max(0.0, min(target_pct, knee) - state.soc_percent) / 100.0 * battery_kwh
+            above = max(0.0, target_pct - max(knee, state.soc_percent)) / 100.0 * battery_kwh
+            return below / rate + above / min(rate, EB_ABOVE_KNEE_KW)
         if hasattr(self.profile, 'time_to_charge_kwh'):
             return self.profile.time_to_charge_kwh(state.soc_percent, target_pct)
         return gap_kwh / 5.0
