@@ -2984,7 +2984,7 @@ function updateOVBanner(){
     }
     document.getElementById('override-text').textContent=txt;
 }
-setInterval(updateOVBanner,60000);
+setInterval(loadOV,60000);  // re-check the server: an override can end there (SOC target reached) while this page is open
 function saveOV(){try{localStorage.setItem('fwh_ov',JSON.stringify(OV))}catch(e){}}
 function loadOV(){
     try{const s=localStorage.getItem('fwh_ov');if(s){OV=JSON.parse(s);updateOVBanner();if(OV.active)document.getElementById('cancel-ov-btn').style.display='block'}}catch(e){}
