@@ -73,8 +73,10 @@ def t_modbus(a):
     from pymodbus.client import ModbusTcpClient
     c = ModbusTcpClient(host=host, port=port, timeout=5)
     if not c.connect():
-        raise RuntimeError(f'No answer from {host}:{port}. Check the IP and that Modbus TCP '
-                           'is reachable from the NAS.')
+        raise RuntimeError(f'No answer from {host}:{port}. Check the IP, that the aGate is on '
+                           'your home network (some are installed on cellular only, so it '
+                           'appears in the Franklin app but not on your router), and that the '
+                           'installer has enabled Modbus TCP.')
     try:
         r = c.read_holding_registers(1037, count=1)
         if r.isError() or not r.registers:
@@ -123,10 +125,16 @@ def t_franklin(a):
     user = os.environ.get('FRANKLIN_USERNAME', '')
     pw = os.environ.get('FRANKLIN_PASSWORD', '')
     gw = os.environ.get('FRANKLIN_GATEWAY_ID', '')
+    def _placeholder(v):
+        return not v or v.startswith('your_') or 'example.com' in v
     missing = [n for n, v in (('FRANKLIN_USERNAME', user), ('FRANKLIN_PASSWORD', pw),
-                              ('FRANKLIN_GATEWAY_ID', gw)) if not v]
+                              ('FRANKLIN_GATEWAY_ID', gw)) if _placeholder(v)]
     if missing:
-        raise ValueError('Not set in .env: ' + ', '.join(missing))
+        raise ValueError('Not set in .env (still empty or the template value): '
+                         + ', '.join(missing)
+                         + '. FRANKLIN_GATEWAY_ID is the aGate serial number from the Franklin '
+                           'app (device info). After editing .env run '
+                           '"docker compose up -d --force-recreate", then test again.')
     from franklinwh import Client, TokenFetcher
 
     async def go():
@@ -143,6 +151,11 @@ def t_franklin(a):
                 + (f' (server error {code.group(1)})' if code else '')
                 + '. This is on Franklin\'s side, not your account. The automation does not need '
                   'it while the local connection works; the cloud is only a last-resort fallback.')
+        if re.search(r'\b181\b', msg) or 'without permission' in msg:
+            raise RuntimeError(
+                f'Logged in, but this account has no access to aGate •••• {gw[-4:]}. Check '
+                'FRANKLIN_GATEWAY_ID in .env against the aGate serial in the Franklin app, and '
+                'that this login is the owner (or a user with full access) of that system.')
         raise
     if not stats:
         raise RuntimeError('Logged in, but the gateway returned no data')
@@ -326,14 +339,17 @@ def t_local(a):
                 break
         if not host:
             raise RuntimeError('No aGate address set and none found on the local network. '
-                               'Enter the aGate IP and test again.')
+                               'Enter the aGate IP and test again. If the aGate is on '
+                               'cellular only, connect it to your network first.')
     host = _need_host(host, 'aGate IP')
     gw = lg.LocalGateway(host=host, enabled=True)
     try:
         flow = gw.probe()
     except Exception as e:
         raise RuntimeError(f'No local connection to {host}: {e}. Check the IP; the aGate '
-                           'must be on the same network as this server.')
+                           'must be on the same network as this server. Some aGates are '
+                           'installed on cellular only: if it is missing from your router\'s '
+                           'client list, connect it to Wi-Fi or Ethernet in the Franklin app.')
     mode = lg.MODE_LABEL.get(flow.get('mode'), flow.get('mode_name') or '?')
     progs = ', '.join(p['name'] for p in flow.get('programmes', []) if p.get('name'))
     soc = flow.get('soc_pct')

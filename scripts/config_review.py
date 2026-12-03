@@ -305,15 +305,25 @@ def setting_row(ent: settings.Entry, store: Dict[str, dict], extra: dict = None)
     return row
 
 
+def _is_placeholder(v: Optional[str]) -> bool:
+    """Template values from .env.minimal.example count as not set."""
+    return not v or v.startswith('your_') or 'example.com' in v
+
+
 def secret_row(name: str, label: str = None, help_text: str = '') -> dict:
     v = os.environ.get(name)
+    if _is_placeholder(v):
+        v = None
     shown = None
     if v and name == 'FRANKLIN_GATEWAY_ID':
         shown = '•••• ' + v[-4:]
     ent = settings.BY_ENV.get(name)
+    base_help = help_text or (ent.help if ent else '')
+    where = (f'Kept in .env as {name}. To change it, edit .env on the host and run '
+             f'"docker compose up -d --force-recreate", then reload.')
     row = {'kind': 'secret', 'env_name': name,
            'label': label or SECRET_LABELS.get(name, name),
-           'help': help_text or (ent.help if ent else ''),
+           'help': (base_help + ' ' + where).strip(),
            'set': bool(v), 'shown': shown, 'status': 'env',
            'required_if': ent.required_if if ent else '', 'hints': [],
            'testable': name in SECRET_TESTS, 'test': SECRET_TESTS.get(name)}
@@ -321,8 +331,8 @@ def secret_row(name: str, label: str = None, help_text: str = '') -> dict:
         row['hints'].append({'level': 'warn', 'text':
                              'Required' + ('' if row['required_if'] == 'always' else
                                            f" while {LABELS.get(row['required_if'], row['required_if'])} is on") +
-                             f': add {name}=... to .env on the host, run docker compose up -d, '
-                             'then reload this review.'})
+                             f': set {name}=... in .env on the host (replace any template value), '
+                             'run "docker compose up -d --force-recreate", then reload this review.'})
     return row
 
 
@@ -362,9 +372,34 @@ def review_payload() -> Dict[str, Any]:
     profile = _profile()
     reading = _latest_reading()
 
+    # Azimuth entered as a compass bearing (paperwork style) points the array north
+    az = rows_by_key.get('forecast.house_azimuth')
+    if az is not None:
+        try:
+            v = float(az.get('proposed'))
+            if abs(v) > 120:
+                az['hints'].append({'level': 'warn', 'text': (
+                    f'{v:.0f} points the array north. If this came from permit paperwork it is '
+                    f'probably a compass bearing: use {((v - 180 + 180) % 360) - 180:.0f} here '
+                    f'(0 = south).')})
+        except (TypeError, ValueError):
+            pass
+
     # ---- Connection: one gateway card -------------------------------------
     gw_rows = [secret_row('FRANKLIN_USERNAME'), secret_row('FRANKLIN_PASSWORD'),
-               secret_row('FRANKLIN_GATEWAY_ID')]
+               secret_row('FRANKLIN_GATEWAY_ID'),
+               info_row('Franklin app tariff (required)',
+                        'Set in the Franklin app, not here: Settings → Tariff Settings → one period, '
+                        '12:00 AM to 12:00 AM, every day, every month, mode "aPower charges from '
+                        'solar".',
+                        'The engine uses Time-of-Use as its hold mode (solar charges the battery, '
+                        'the grid runs the house) and does all the timing itself. With an '
+                        "installer's rate-period schedule the aGate does something different each "
+                        'time the engine picks TOU.'),
+               info_row('aGate on your network',
+                        'The aGate must be on your home network (Wi-Fi or Ethernet), not cellular '
+                        "only. If it isn't in your router's client list, connect it in the Franklin "
+                        'app, then reserve its IP in the router.')]
     for k in ('modbus.host', 'local.enabled', 'modbus.enabled'):
         gw_rows.append(rows_by_key[k])
     rows_by_key['local.enabled']['testable'] = True
@@ -374,15 +409,17 @@ def review_payload() -> Dict[str, Any]:
     if profile:
         gw_rows.append(info_row('Batteries on this aGate',
                                 f"{profile.get('battery_count', '?')} × aPower "
-                                f"({profile.get('capacity_per_battery_kwh', '?')} kWh each, "
-                                f"SoH {profile.get('soh_percent', '?')}%)",
+                                f"(SoH {profile.get('soh_percent', '?')}%)",
                                 'Detected from Modbus. Details on the Battery screen.'))
     cards = {s[0]: [] for s in SCREENS}
     cards['connection'].append({'title': 'aGate', 'subtitle': 'FranklinWH gateway', 'rows': gw_rows})
 
     # ---- Battery ------------------------------------------------------------
     cnt, cap = rows_by_key['battery.count'], rows_by_key['battery.capacity_kwh']
-    det_cnt, det_cap = profile.get('battery_count'), profile.get('total_capacity_kwh')
+    # Only the count is read from the aGate; total capacity in the profile is
+    # count x a per-unit constant, not a measurement (the measured value is
+    # added as its own hint below).
+    det_cnt, det_cap = profile.get('battery_count'), None
     if profile.get('discovery_source') != 'modbus':
         # 'config' is the .env value and 'defaults' is the code default (1 x 13.6):
         # neither is a detection, and a fresh install must not inherit them
@@ -404,11 +441,26 @@ def review_payload() -> Dict[str, Any]:
             r['hints'].append({'level': 'warn', 'text': f'Detected {det}, configured '
                                f"{r['proposed']}. Check which is right."})
     try:
+        from system_profile import APOWER_KWH_PER_UNIT_RANGE as _rng
+    except Exception:
+        _rng = (12.5, 15.5)
+    try:
         c, k = int(float(cnt['proposed'])), float(cap['proposed'])
-        if abs(k - c * 13.6) > 0.5:
-            cap['hints'].append({'level': 'warn', 'text': f'{c} aPower 2 units = {c * 13.6:.1f} kWh.'})
-    except (TypeError, ValueError):
+        if not (_rng[0] <= k / c <= _rng[1]):
+            cap['hints'].append({'level': 'warn', 'text': (
+                f'{k / c:.1f} kWh per unit is outside the usual {_rng[0]}–{_rng[1]} kWh '
+                f'(original aPower 13.6 kWh rated; aPower 2 about 14.2 kWh usable).')})
+    except (TypeError, ValueError, ZeroDivisionError):
         pass
+    try:
+        from system_profile import measured_capacity_kwh
+        meas = measured_capacity_kwh()
+    except Exception:
+        meas = None
+    if meas:
+        cap['hints'].append({'level': 'ok', 'text': (
+            f"Measured from your battery: {meas['kwh']} kWh per 100% SOC "
+            f"({meas['n']} evenings). This is the value the engine needs.")})
     app_reserve = reading.get('active_reserve_pct') or reading.get('tou_reserve_pct')
     for k in ('battery.reserve_soc_home', 'battery.reserve_soc_backup'):
         r = rows_by_key[k]
@@ -522,10 +574,12 @@ def review_payload() -> Dict[str, Any]:
     if not has_array_cards:
         cards['arrays'].append({'title': 'No solar arrays', 'rows': [info_row(
             'None configured',
-            'No SOLAR_ARRAY_<ID>_* lines in .env and none in the store. The engine runs without '
-            'solar (no forecast, grid-only charging). To add an array, put its secrets in .env as '
-            'SOLAR_ARRAY_<ID>_EMAIL / _PASSWORD (Enphase) or SOLAR_ARRAY_<ID>_API_KEY (SolarEdge), '
-            'restart, and reload this review; the array card then appears with its fields.')]})
+            'No SOLAR_ARRAY_<ID>_* lines in .env and none in the store. You can commit without '
+            'solar and add it later. To add an array, put its login or key in .env on the host '
+            'under an ID you choose (house, roof ...): SOLAR_ARRAY_HOUSE_EMAIL and '
+            'SOLAR_ARRAY_HOUSE_PASSWORD for an Enphase Envoy (your Enlighten login), or '
+            'SOLAR_ARRAY_HOUSE_API_KEY for SolarEdge. Then run "docker compose up -d '
+            '--force-recreate" and reload this review; the array card appears with its fields.')]})
     if not any((s_arrays.get(c.get('array_id')) or {}).get('charges_battery') == 1
                for c in cards['arrays']):
         # Fresh install (or no array classified yet): the forecast geometry has
@@ -785,6 +839,26 @@ def rates_cards() -> List[dict]:
                                   f"rate history, not the plan's {pv:.3f}¢. Rate history overrides "
                                   f"peak and off-peak, so editing those two here will not change what "
                                   f"the engine uses until the history row is updated."})
+        reimport = False
+        if i == 0:
+            # rate_schedule.json edited after the plan was saved (T065, #31): the
+            # engine runs on the stored plan, so file edits silently do nothing.
+            try:
+                import migrate_v46
+                _, jpath = migrate_v46.load_rate_schedule()
+                if jpath and Path(jpath).exists() and plan.get('imported_at'):
+                    jtime = datetime.fromtimestamp(Path(jpath).stat().st_mtime)
+                    ptime = datetime.strptime(str(plan['imported_at'])[:19], '%Y-%m-%d %H:%M:%S')
+                    if (jtime - ptime).total_seconds() > 60:
+                        reimport = True
+                        hints.append({'level': 'warn', 'text':
+                                      f'rate_schedule.json was changed ({jtime:%Y-%m-%d %H:%M}) after '
+                                      f'this plan was saved ({ptime:%Y-%m-%d %H:%M}). The engine uses '
+                                      f'this plan, not the file. To use the file, choose "Re-import '
+                                      f'rate_schedule.json" below and commit; otherwise edit the plan '
+                                      f'here.'})
+            except Exception:
+                pass
         out.append({'title': plan['name'], 'subtitle':
                     ('Battery meter · drives the engine' if i == 0 else 'Billing only'),
                     'kind': 'rate_plan', 'hints': hints, 'plan': {
@@ -792,7 +866,8 @@ def rates_cards() -> List[dict]:
                         'name': plan['name'], 'default_tier': plan.get('default_tier'),
                         'export_capable': bool(plan.get('export_capable')),
                         'net_metering': plan.get('net_metering'),
-                        'imported_at': plan.get('imported_at'), 'seasons': seasons},
+                        'imported_at': plan.get('imported_at'), 'seasons': seasons,
+                        'reimport_available': reimport},
                     'rows': []})
     out.append({'title': 'In effect today', 'rows': [
         info_row('Peak window', f'{win.start}–{win.end}, {win.days_mode()}' if win else 'not resolved',

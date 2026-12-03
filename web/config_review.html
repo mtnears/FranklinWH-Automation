@@ -416,8 +416,22 @@ function planTemplates(){
       {name: 'summer', months: [6,7,8,9], tiers: {off_peak: '', partial_peak: '', peak: ''}, windows: [
         {tier: 'partial_peak', days: ev, start: '15:00', end: '16:00'}, {tier: 'peak', days: ev, start: '16:00', end: '21:00'}, {tier: 'partial_peak', days: ev, start: '21:00', end: '00:00'}]},
       {name: 'winter', months: [10,11,12,1,2,3,4,5], tiers: {off_peak: '', partial_peak: '', peak: ''}, windows: [
-        {tier: 'partial_peak', days: ev, start: '15:00', end: '16:00'}, {tier: 'peak', days: ev, start: '16:00', end: '21:00'}, {tier: 'partial_peak', days: ev, start: '21:00', end: '00:00'}]}]}}
+        {tier: 'partial_peak', days: ev, start: '15:00', end: '16:00'}, {tier: 'peak', days: ev, start: '16:00', end: '21:00'}, {tier: 'partial_peak', days: ev, start: '21:00', end: '00:00'}]}]}},
+    // Named PG&E plans with prices filled in (bundled, non-CARE, $/kWh x 100). Prices change
+    // during the year: check them against the "Details of charges" page of your bill.
+    pgeTou3('pge-eelec', 'PG&E E-ELEC (prices as of Jun 2026, check your bill)', 'PG&E E-ELEC',
+            {off_peak: '33.358', partial_peak: '39.026', peak: '55.214'},
+            {off_peak: '28.468', partial_peak: '29.854', peak: '32.063'}),
+    pgeTou3('pge-ev2a', 'PG&E EV2-A (prices as of Mar 2026, check your bill)', 'PG&E EV2-A',
+            {off_peak: '22.558', partial_peak: '42.760', peak: '53.809'},
+            {off_peak: '22.558', partial_peak: '39.428', peak: '41.099'})
   ];
+  function pgeTou3(id, label, name, summer, winter){
+    var w = function(){ return [{tier: 'partial_peak', days: ev.slice(), start: '15:00', end: '16:00'}, {tier: 'peak', days: ev.slice(), start: '16:00', end: '21:00'}, {tier: 'partial_peak', days: ev.slice(), start: '21:00', end: '00:00'}]; };
+    return {id: id, label: label, plan: {name: name, default_tier: 'off_peak', holiday_tier: 'off_peak', seasons: [
+      {name: 'summer', months: [6,7,8,9], tiers: summer, windows: w()},
+      {name: 'winter', months: [10,11,12,1,2,3,4,5], tiers: winter, windows: w()}]}};
+  }
 }
 function planFromCard(p){   // the existing plan as the editor's structure; inherited prices become explicit
   return {id: p.id, name: p.name, default_tier: p.default_tier || 'off_peak', holiday_tier: p.holiday_tier || p.default_tier || 'off_peak',
@@ -519,8 +533,13 @@ function newPlanHtml(){
 function planAct(t){
   var act = t.dataset.peAct, i = +t.dataset.i, j = +t.dataset.j;
   if (act === 'tpl') { var tp = planTemplates().filter(function(x){ return x.id === t.dataset.tpl; })[0]; startPlanEdit(JSON.parse(JSON.stringify(tp.plan))); return; }
-  if (act === 'edit') { var card = null; data.screens.forEach(function(sc){ sc.cards.forEach(function(c){ if (c.kind === 'rate_plan' && c.plan.id === +t.dataset.pid) card = c; }); });
-    if (card) { Object.keys(edits).forEach(function(k){ if (/^(rate|win)\./.test(k)) delete edits[k]; }); startPlanEdit(planFromCard(card.plan)); } return; }
+  if (act === 'edit' || act === 'edit-add-win') { var card = null; data.screens.forEach(function(sc){ sc.cards.forEach(function(c){ if (c.kind === 'rate_plan' && c.plan.id === +t.dataset.pid) card = c; }); });
+    if (card) { Object.keys(edits).forEach(function(k){ if (/^(rate|win)\./.test(k)) delete edits[k]; }); startPlanEdit(planFromCard(card.plan));
+      // "+ time window" on a season in view mode (T066): open the editor with a new window in that season
+      if (act === 'edit-add-win' && planEdit && planEdit.seasons[i]) { var se = planEdit.seasons[i], tw = planTiers(se).filter(function(x){ return x !== 'off_peak'; });
+        se.windows.push({tier: tw[0] || 'off_peak', days: ALLD.slice(), start: '16:00', end: '21:00'}); syncPlanEdit(); } }
+    return; }
+  if (act === 'reimport') { if (edits.rate_plan_reimport) delete edits.rate_plan_reimport; else edits.rate_plan_reimport = '1'; render(); return; }
   if (act === 'cancel') { cancelPlanEdit(); return; }
   var s = planEdit.seasons[i];
   if (act === 'month') { var m = +t.dataset.m, k = s.months.indexOf(m); if (k >= 0) s.months.splice(k, 1); else { planEdit.seasons.forEach(function(o){ var q = o.months.indexOf(m); if (q >= 0) o.months.splice(q, 1); }); s.months.push(m); s.months.sort(function(a, b){ return a - b; }); } }
@@ -566,7 +585,7 @@ function ratePlanHtml(card){
         ((ke in edits ? edits[ke] : w.end_time) === '00:00' ? '<span class="muted">(midnight)</span>' : '') +
         '<span class="muted">' + esc(daysLabel(w.days)) + '</span></div>';
     });
-    h += '</div></div>';
+    h += '</div><div style="margin-top:6px"><button class="mini add" data-pe-act="edit-add-win" data-pid="' + p.id + '" data-i="' + si + '">+ time window</button></div></div>';
   });
   var shared = p.seasons.some(function(s){ return s.windows.some(function(w){ return w.shared; }); });
   h += '<div class="muted" style="margin-top:10px">Prices and times can be changed in place.' +
@@ -574,6 +593,10 @@ function ratePlanHtml(card){
     ' To add or remove seasons, tiers or time windows, <button class="mini add" data-pe-act="edit" data-pid="' + p.id + '">edit the plan structure</button>' +
     ' (every season\'s prices are then written explicitly, nothing inherited).</div>';
   (card.hints || []).forEach(function(x){ h += '<div class="hint ' + esc(x.level) + '" style="margin-top:8px">' + esc(x.text) + '</div>'; });
+  if (p.reimport_available) {
+    h += '<div style="margin-top:8px"><button class="mini' + (edits.rate_plan_reimport ? ' add' : '') + '" data-pe-act="reimport">' +
+      (edits.rate_plan_reimport ? '✓ Will re-import rate_schedule.json on commit (click to undo)' : 'Re-import rate_schedule.json') + '</button></div>';
+  }
   return h;
 }
 // Every editable key in one season block (its prices and its windows)
@@ -630,7 +653,8 @@ function summaryHtml(){
   h += '<div class="card"><div class="card-h"><span class="card-t">Your edits</span></div>';
   var planLine = planEdit ? '<li><b>Rate plan</b>' + (planEdit.id == null ? 'new plan ' : 'structure rebuilt: ') + '<code>' + esc(planEdit.name || '(unnamed)') + '</code>, ' +
       planEdit.seasons.length + ' season' + (planEdit.seasons.length === 1 ? '' : 's') + ', ' +
-      planEdit.seasons.reduce(function(n, s){ return n + s.windows.length; }, 0) + ' time windows</li>' : '';
+      planEdit.seasons.reduce(function(n, s){ return n + s.windows.length; }, 0) + ' time windows</li>' :
+      (edits.rate_plan_reimport ? '<li><b>Rate plan</b>re-imported from <code>rate_schedule.json</code></li>' : '');
   h += (edited.length || rateEdits.length || planLine) ? '<ul class="sumlist">' + edited.map(function(r){
       return '<li><b>' + esc(r.label) + '</b><code>' + esc(baseValue(r) ?? '—') + '</code> → <code>' + esc(edits[r.key] || '(blank)') + '</code></li>'; }).join('') +
       rateEdits.map(function(k){ return '<li><b>' + esc(rateLabel(k)) + '</b> → <code>' + esc(edits[k]) + '</code></li>'; }).join('') + planLine + '</ul>'

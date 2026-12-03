@@ -497,7 +497,8 @@ def _load_rates_from_db(db_path: str, today: str) -> Optional[dict]:
             "Rates from DB: %s (%s, effective %s) — peak=%.3f¢  off_peak=%.3f¢",
             row['rate_name'], rate_type, row['effective_date'], peak, off_peak
         )
-        return {'peak': peak, 'off_peak': off_peak}
+        return {'peak': peak, 'off_peak': off_peak,
+                'effective_date': row['effective_date'], 'rate_name': row['rate_name']}
 
     except Exception as e:
         logger.warning("rate_history DB lookup failed (%s) — using JSON rates", e)
@@ -723,8 +724,25 @@ def load_rate_schedule(json_path: str) -> RateSchedule:
                     current_month
                 )
 
-    # --- Step 3: DB override for peak/off_peak (preserves existing behaviour) ---
+    # --- Step 3: DB override for peak/off_peak ---
+    # rate_history holds one peak/off-peak pair per effective date and has no
+    # season of its own. A row applies only within the plan season it was
+    # entered for (T067, #31: a Summer row kept overriding the plan's Winter
+    # prices). CARE rates live only here, so same-season rows still apply.
     db_rates = _load_rates_from_db(db_path, today)
+    if db_rates and active_season_name:
+        row_season = None
+        try:
+            import rate_config
+            row_season = rate_config.season_of(db_rates['effective_date'])
+        except Exception:
+            pass
+        if row_season and row_season != active_season_name:
+            logger.info(
+                "rate_history row '%s' (effective %s, %s season) ignored: today is in the "
+                "plan's %s season, whose prices apply", db_rates.get('rate_name'),
+                db_rates['effective_date'], row_season, active_season_name)
+            db_rates = None
     if db_rates:
         tier_rates['peak'] = db_rates['peak']
         tier_rates['off_peak'] = db_rates['off_peak']

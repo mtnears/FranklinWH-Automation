@@ -268,6 +268,13 @@ def _resolve_from_json(date_str: str):
 # Public API
 # =============================================================================
 
+def season_of(d) -> Optional[str]:
+    """Name of the plan season a date falls in (store plan, else JSON), or None."""
+    date_str = _date_str(d)
+    base = _resolve_from_tables(date_str) or _resolve_from_json(date_str)
+    return base[2] if base else None
+
+
 def resolve_rates(d, use_cache: bool = True) -> Optional[RateResolution]:
     """Canonical per-date tier rates. None if nothing resolves — callers
     should skip/warn rather than invent rates."""
@@ -295,6 +302,11 @@ def resolve_rates(d, use_cache: bool = True) -> Optional[RateResolution]:
 
     if rates:
         overlay = _history_overlay(date_str)
+        if overlay and season:
+            # A row applies only within the season it was entered for (T067)
+            row_season = season_of(overlay[4])
+            if row_season and row_season != season:
+                overlay = None
         if overlay:
             peak_c, off_c, olabel, oname, oeff = overlay
             rates = dict(rates)

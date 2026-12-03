@@ -645,6 +645,37 @@ def build_plan(edits: Dict[str, Any], choices: Dict[str, str]) -> Dict[str, Any]
         if not rp_errors:
             rates_plan['replace'] = rp
         edits = {k: v for k, v in edits.items() if not k.startswith(('rate.', 'win.'))}
+
+    # The plan's export flags follow the Billing step (T074). The plan editor
+    # never asked, so every plan saved there was marked non-export and Health
+    # warned "export strategy on a non-export plan".
+    # Only once the setting has actually been chosen: an install still on the
+    # code default keeps its plan's flags as they are.
+    comp = final_text.get('billing.export_compensation')
+    if comp is None and not _blank(edits.get('billing.export_compensation')):
+        # chosen on this commit but equal to the default (so stored as no row)
+        comp = str(edits['billing.export_compensation']).strip()
+    if comp:
+        exp_cap = 0 if comp == 'no_export' else 1
+        exp_nm = {'net_metering': 'nem2', 'net_billing': 'nem3'}.get(comp, '')
+        if rates_plan['replace']:
+            rates_plan['replace']['export_capable'] = exp_cap
+            rates_plan['replace']['net_metering'] = exp_nm
+        rates_plan['export_flags'] = (exp_cap, exp_nm)
+    if str(edits.get('rate_plan_reimport') or '') in ('1', 'true') and not rates_plan['replace']:
+        # Re-import rate_schedule.json over the stored plan (T065, #31)
+        known.add('rate_plan_reimport')
+        import migrate_v46
+        rs_json, rs_path = migrate_v46.load_rate_schedule()
+        if not rs_json:
+            errors.append(f'Re-import: {rs_path} not found')
+        else:
+            rs_errs, _ = migrate_v46.validate_rate_schedule(rs_json, False)
+            if rs_errs:
+                errors.extend(f'Re-import of rate_schedule.json: {e}' for e in rs_errs)
+            else:
+                rates_plan['reimport'] = rs_json.get('name') or 'rate_schedule.json'
+        edits = {k: v for k, v in edits.items() if not k.startswith(('rate.', 'win.'))}
     if not rate_cards and not rates_plan['replace']:
         # No plan in the store: an un-migrated install still has rate_schedule.json
         # (imported at commit); a fresh install must build the plan on the Rates step
@@ -842,6 +873,11 @@ def _apply(conn: sqlite3.Connection, plan: Dict[str, Any]) -> Dict[str, int]:
         n['rate_rows_written'] += 1
     for pid in plan['rates']['plans']:
         conn.execute("UPDATE rate_plans SET source = 'review', imported_at = ? WHERE id = ?", (now, pid))
+    flags = plan['rates'].get('export_flags')
+    if flags:
+        # Active plan's export flags follow billing.export_compensation (T074)
+        conn.execute('UPDATE rate_plans SET export_capable = ?, net_metering = ? WHERE active = 1',
+                     flags)
     return n
 
 
@@ -992,6 +1028,17 @@ def commit(edits: Dict[str, Any], choices: Dict[str, str], dry_run: bool = False
                                    'windows': plan['rates']['windows']}}}
 
     snap = take_snapshot('pre-review')
+    if plan['rates'].get('reimport'):
+        import migrate_v46
+        rs_json, _ = migrate_v46.load_rate_schedule()
+        c0 = _rw_connect()
+        try:
+            c0.execute('UPDATE rate_plans SET active = 0 WHERE active = 1')
+            c0.commit()
+        finally:
+            c0.close()
+        migrate_v46.import_rate_plan(rs_json, False)
+        summary['rate_plan_reimported'] = plan['rates']['reimport']
     imported = None if plan['rates'].get('replace') else _ensure_rate_plan()
     if imported:
         summary['rate_plan_imported'] = imported
