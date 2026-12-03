@@ -144,7 +144,7 @@ class Config:
     FRANKLIN_GATEWAY_ID: str = field(default_factory=lambda: settings.raw('FRANKLIN_GATEWAY_ID', ''))
     
     # ===== Required: Battery Configuration =====
-    BATTERY_CAPACITY_KWH: float = field(default_factory=lambda: get_float('BATTERY_CAPACITY_KWH', 30.0))
+    BATTERY_CAPACITY_KWH: float = field(default_factory=lambda: get_float('BATTERY_CAPACITY_KWH', 27.2))
     CHARGE_RATE_PER_HOUR: float = field(default_factory=lambda: get_float('CHARGE_RATE_PER_HOUR', 32.0))
     
     # ===== Feature Toggles =====

@@ -171,12 +171,15 @@ REGISTRY: List[Entry] = [
        vmin=1, vmax=15, confirm=True,
        help='Number of aPower units. Detected from Modbus and the cloud serials; set an '
             'override only if detection is wrong.'),
-    _e('battery.capacity_kwh', ('BATTERY_CAPACITY_KWH',), DETECTED, 'float', 30.0, 'B',
+    _e('battery.capacity_kwh', ('BATTERY_CAPACITY_KWH',), DETECTED, 'float', 27.2, 'B',
        category='battery', vmin=5, vmax=200, confirm=True,
-       help='Total usable capacity of all aPower units combined. Detected; aPower 2 is '
-            '13.6 kWh each.',
-       recommend='Should be close to battery count x 13.6 kWh for aPower 2.',
-       note='Code default 30.0 is wrong for aPower 2'),
+       help='Usable energy of all aPower units combined: what the batteries deliver from '
+            '100% to 0% SOC. aPower 2 is rated 15 kWh and delivers about 14.2 kWh each; the '
+            'original aPower is rated 13.6 kWh. Once you have a few evenings of data, '
+            'Configuration Health shows the value measured from your own battery.',
+       recommend='Use the measured value from Configuration Health; otherwise about 14.2 kWh '
+                 'per aPower 2.',
+       note='Code default 27.2 (2 x 13.6) is deliberately conservative'),
     _e('battery.backup_reserve_pct', ('BACKUP_RESERVE_PCT',), SETTING, 'float', 20.0, 'B',
        category='battery', vmin=0, vmax=100,
        help="The engine's planning floor: it never plans to discharge below this. It "
@@ -284,7 +287,9 @@ REGISTRY: List[Entry] = [
        help='Tilt of the battery-charging array in degrees (0 = flat).'),
     _e('forecast.house_azimuth', ('FORECAST_HOUSE_AZIMUTH',), SETTING, 'int', None, 'F',
        category='forecast', vmin=-180, vmax=180, required_if='features.forecast',
-       help='Azimuth of the battery-charging array (0 = south, -90 = east, 90 = west).'),
+       help='Direction the battery-charging array faces: 0 = south, -90 = east, 90 = west. '
+            'Permit and interconnection paperwork usually gives a compass bearing (north = 0, '
+            'south = 180): subtract 180, so 170 on the paperwork is -10 here.'),
     _e('forecast.house_kwp', ('FORECAST_HOUSE_KWP',), SETTING, 'float', None, 'F',
        category='forecast', vmin=0, vmax=100, required_if='features.forecast',
        help='DC nameplate (kWp) of the battery-charging array; the forecast input.'),

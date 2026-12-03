@@ -40,7 +40,7 @@ except ImportError:
 
 # Constants — module defaults are LAST-RESORT fallbacks only; per-date values
 # come from rate_config (peak window) and app_config (capacity) at runtime.
-BATTERY_CAPACITY_KWH = 30          # superseded by app_config battery.capacity_kwh
+BATTERY_CAPACITY_KWH = 27.2        # fallback only; app_config battery.capacity_kwh is used
 PEAK_START_HOUR = 17               # superseded by rate_config.peak_window_for_date
 PEAK_END_HOUR = 20                 # superseded by rate_config.peak_window_for_date
 OFF_GRID_END_HOUR = 23.5  # 11:30 PM — captures most solar discharge overnight

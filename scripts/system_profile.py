@@ -57,7 +57,11 @@ DEFAULT_CONSUMPTION_KW = 1.0
 
 # Default battery parameters (discovered or configured)
 DEFAULT_BATTERY_COUNT = 1
-DEFAULT_CAPACITY_KWH = 13.6  # Single FranklinWH aPower
+DEFAULT_CAPACITY_KWH = 13.6  # Per aPower when nothing better is known. Deliberately low:
+                             # original aPower is rated 13.6 kWh; aPower 2 is rated 15 kWh
+                             # and delivers ~14.2 kWh AC per 100% SOC (measured, 12/2026).
+# Plausible usable kWh per aPower unit (both models), for configuration checks
+APOWER_KWH_PER_UNIT_RANGE = (12.5, 15.5)
 DEFAULT_MAX_CHARGE_KW = 5.0
 DEFAULT_MAX_DISCHARGE_KW = 5.0
 DEFAULT_BACKUP_RESERVE_PCT = 20
@@ -797,6 +801,60 @@ def load_profile(input_path: str) -> Optional[SystemProfile]:
 
     logger.info(f"Profile loaded from {input_path} (rebuilt {profile.last_rebuilt})")
     return profile
+
+
+def measured_capacity_kwh(db_path: str = None, days: int = 21,
+                          min_drop_pct: float = 20.0) -> Optional[dict]:
+    """Usable capacity measured from this install's own evenings.
+
+    For each recent day, takes 16:00–22:00 readings. When SOC falls by at least
+    min_drop_pct with essentially no charging in the window, energy delivered by
+    the battery (integrated battery_kw, discharge positive) divided by the SOC
+    drop gives kWh per 100% SOC — what the engine needs to turn kWh into SOC
+    targets. AC-side, so inverter losses are included (2 x aPower 2 measures
+    ~28.5 kWh against 30 rated).
+
+    Returns {'kwh': median, 'n': evenings, 'low': min, 'high': max} or None
+    when fewer than 5 usable evenings exist.
+    """
+    import sqlite3
+    from statistics import median
+    db_path = db_path or os.path.join(os.getenv('DATA_DIR', '/app/data'), 'franklin.db')
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        rows = conn.execute(
+            "SELECT timestamp, soc_pct, battery_kw FROM system_readings "
+            "WHERE timestamp >= datetime('now', 'localtime', ?) "
+            "AND CAST(strftime('%H', timestamp) AS INTEGER) BETWEEN 16 AND 21 "
+            "AND soc_pct IS NOT NULL AND battery_kw IS NOT NULL "
+            "ORDER BY timestamp", (f'-{int(days)} days',)).fetchall()
+        conn.close()
+    except Exception as e:
+        logger.debug(f"measured_capacity_kwh: {e}")
+        return None
+    by_day = defaultdict(list)
+    for ts, soc, kw in rows:
+        by_day[ts[:10]].append((datetime.fromisoformat(ts), soc, kw))
+    values = []
+    for pts in by_day.values():
+        if len(pts) < 10:
+            continue
+        out = chg = 0.0
+        for a, b in zip(pts, pts[1:]):
+            h = (b[0] - a[0]).total_seconds() / 3600.0
+            if h <= 0 or h > 0.2:
+                continue
+            if a[2] > 0:
+                out += a[2] * h
+            else:
+                chg -= a[2] * h
+        drop = pts[0][1] - pts[-1][1]
+        if drop >= min_drop_pct and chg < 0.5 and out > 0:
+            values.append(out / (drop / 100.0))
+    if len(values) < 5:
+        return None
+    return {'kwh': round(median(values), 1), 'n': len(values),
+            'low': round(min(values), 1), 'high': round(max(values), 1)}
 
 
 # ---------------------------------------------------------------------------
