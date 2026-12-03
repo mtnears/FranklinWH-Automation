@@ -84,6 +84,8 @@ PEAK_NEED_COOL_ABOVE_F = 72.0
 PEAK_NEED_MARGIN_KWH = 3.0          # spread of evening load at a given temperature
 NEED_CHARGE_MAX_PCT = 100.0         # EB may charge past the taper knee up to this
 EB_ABOVE_KNEE_KW = 4.5              # charge rate above the knee (aPower 2: ~4.7 kW)
+ROUND_TRIP_EFFICIENCY = 0.90        # grid -> battery -> home; a late (post-cheap-window)
+                                    # charge must beat the peak rate after this loss
 
 # Minimum solar (kW) to consider "producing"
 MIN_SOLAR_PRODUCING_KW = 0.1
@@ -1862,6 +1864,26 @@ class AdaptiveEngine:
                 'past_deadline': False, 'cheapest_tier': tier,
                 'cheapest_rate': rate, 'deadline': deadline}
 
+    def _late_charge_pays(self, state: SystemState) -> tuple:
+        """Whether grid charging NOW is cheaper than buying the same energy at peak.
+
+        Used once the cheap window is over (partial-peak shoulder). Energy bought
+        now reaches the home after the round-trip loss, so it pays only when
+        current_rate / ROUND_TRIP_EFFICIENCY < peak rate. On EV2-A and E-ELEC
+        winter rates it doesn't (39.4/0.9 > 41.1, 29.9/0.9 > 32.1); in summer it
+        does. Returns (pays, effective_cents, peak_cents); (True, None, None)
+        when the peak rate can't be read, which keeps the previous behaviour.
+        """
+        try:
+            peak_start = self.rates.next_peak_start(state.timestamp)
+            if peak_start is None:
+                return True, None, None
+            _, peak_rate = self.rates.current_tier(peak_start)
+            effective = state.current_rate_cents / ROUND_TRIP_EFFICIENCY
+            return effective < peak_rate, round(effective, 2), round(peak_rate, 2)
+        except Exception:
+            return True, None, None
+
     def _evaluate_eb_gap(self, state: SystemState) -> Optional[Decision]:
         """EB gap charging — grid charges only what solar can't provide.
 
@@ -1981,6 +2003,19 @@ class AdaptiveEngine:
                     confidence=0.9, priority=7, action="switch_to_tou", metrics=metrics,
                 )
             if state.soc_percent < ceiling_pct:
+                late_timing = self._eb_charge_timing(state, hours_to_peak)
+                if late_timing['past_deadline']:
+                    pays, eff, peak_c = self._late_charge_pays(state)
+                    if not pays:
+                        metrics['late_charge_effective_cents'] = eff
+                        metrics['late_charge_peak_cents'] = peak_c
+                        return self._decide(
+                            state, "time_of_use",
+                            f"EB stopped at {state.soc_percent:.0f}%: cheap window over and charging now "
+                            f"costs {eff:.1f}¢ after losses vs {peak_c:.1f}¢ at peak — "
+                            f"TOU holds for peak, any shortfall taken at peak",
+                            confidence=0.9, priority=7, action="switch_to_tou", metrics=metrics,
+                        )
                 return self._decide(
                     state, "emergency_backup",
                     f"EB committed: SOC {state.soc_percent:.0f}% < ceiling {ceiling_pct:.0f}%, "
@@ -2042,6 +2077,18 @@ class AdaptiveEngine:
         # gap is still worth closing now (partial-peak < peak). This path should
         # be the exception — the deadline-based horizon starts EB before it.
         late = ("Cheap window missed — " if timing['past_deadline'] else "")
+        if timing['past_deadline']:
+            pays, eff, peak_c = self._late_charge_pays(state)
+            if not pays:
+                metrics['late_charge_effective_cents'] = eff
+                metrics['late_charge_peak_cents'] = peak_c
+                return self._decide(
+                    state, "time_of_use",
+                    f"Cheap window missed — gap {gap_kwh:.1f} kWh, but charging now costs "
+                    f"{eff:.1f}¢ after losses vs {peak_c:.1f}¢ at peak — not worth it; "
+                    f"TOU holds for peak, any shortfall taken at peak",
+                    confidence=0.85, priority=7, action="switch_to_tou", metrics=metrics,
+                )
         if timing['past_deadline'] or state.current_rate_cents <= cheapest_rate:
             charge_time_hours = self._eb_charge_time_hours(state, ceiling_pct, gap_kwh)
 
@@ -2216,6 +2263,17 @@ class AdaptiveEngine:
         if timing['past_deadline']:
             metrics['past_charge_deadline'] = True
         late = ("Cheap window missed — " if timing['past_deadline'] else "")
+        if timing['past_deadline']:
+            pays, eff, peak_c = self._late_charge_pays(state)
+            if not pays:
+                metrics['late_charge_effective_cents'] = eff
+                metrics['late_charge_peak_cents'] = peak_c
+                return self._decide(
+                    state, "time_of_use",
+                    f"Cheap window missed — gap {gap_kwh:.1f} kWh, but charging now costs "
+                    f"{eff:.1f}¢ after losses vs {peak_c:.1f}¢ at peak — not worth it",
+                    confidence=0.85, priority=7, action="switch_to_tou", metrics=metrics,
+                )
 
         if gap_kwh < 2.0 and state.solar_kw > 0.3 and horizon > 4:
             return self._decide(

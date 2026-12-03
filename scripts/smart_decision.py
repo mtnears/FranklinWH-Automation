@@ -545,6 +545,33 @@ def adaptive_engine_decision(battery_data, current_mode: str, in_peak: bool, hou
         metrics_str = ", ".join(f"{k}={v}" for k, v in decision.metrics.items())
         log_intelligence(f"Engine metrics: {metrics_str}")
 
+    # Latest decision snapshot for the dashboard's Decision Engine card (T024, #28).
+    # The card used to scrape the last 40 log lines for a CT-only "Engine metrics"
+    # line, so it stayed blank on the EB-gap path, during overrides, and whenever
+    # the line had scrolled past 40 entries.
+    try:
+        import json, os
+        try:
+            reserve = adaptive_engine_instance._backup_reserve_pct(state)
+        except Exception:
+            reserve = None
+        snap = {
+            'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'mode': decision.mode, 'action': decision.action,
+            'priority': decision.priority_level, 'reason': decision.reason,
+            'soc_pct': getattr(state, 'soc_percent', None),
+            'reserve_pct': reserve,
+            'hours_to_peak': getattr(state, 'hours_to_peak', None),
+            'metrics': {k: (v if isinstance(v, (int, float, str, bool)) or v is None else str(v))
+                        for k, v in (decision.metrics or {}).items()},
+        }
+        tmp = config.LOG_DIR / 'engine_metrics.json.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(snap, f)
+        os.replace(tmp, config.LOG_DIR / 'engine_metrics.json')
+    except Exception as e:
+        log_intelligence(f"Engine metrics snapshot not written: {e}")
+
     # Log TOU drift periodically (every 10 decisions)
     if adaptive_engine_instance.decisions_made % 10 == 0:
         drift = adaptive_engine_instance.tou_drift

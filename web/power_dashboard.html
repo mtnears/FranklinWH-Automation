@@ -1934,57 +1934,46 @@ async function update(){
 // populate the Decision Engine card. The metrics are key=value pairs
 // comma-separated, written by adaptive_engine.py each decision cycle.
 async function updateDecisionEngine(){
+    // Latest engine decision snapshot (T024, #28). Both engine paths fill it:
+    // the continuous-target path (ct_* keys) and the EB/gap path (plan keys).
     try{
-        const r=await fetch('/api/intelligence-logs?limit=40');
+        const r=await fetch('/api/engine-metrics');
         if(!r.ok)return;
         const d=await r.json();
-        const logs=d.logs||d.rows||d||[];
-        let metricsLine=null;
-        for(let i=0;i<logs.length;i++){
-            const msg=logs[i].message||logs[i].msg||'';
-            if(msg.indexOf('Engine metrics:')===0){metricsLine=msg;break}
-        }
-        if(!metricsLine)return;
-        // Strip "Engine metrics: " prefix and parse key=value pairs
-        const body=metricsLine.replace(/^Engine metrics:\s*/,'');
-        const m={};
-        body.split(',').forEach(p=>{
-            const kv=p.trim().split('=');
-            if(kv.length===2){const k=kv[0].trim();const v=kv[1].trim();m[k]=isNaN(parseFloat(v))?v:parseFloat(v)}
-        });
-        // Forecast solar — show kWh, with "to battery" framing
+        if(!d||!d.available)return;
+        const m=d.metrics||{};
+        const num=v=>(v===undefined||v===null||v==='')?null:(isNaN(parseFloat(v))?null:parseFloat(v));
+        const pick=(...ks)=>{for(const k of ks){const v=num(m[k]);if(v!==null)return v}return null};
         const setText=(id,t)=>{const el=document.getElementById(id);if(el)el.textContent=t};
-        if(m.ct_remaining_solar_kwh!==undefined){
-            setText('de-forecast',m.ct_remaining_solar_kwh.toFixed(1)+' kWh');
-        }else{setText('de-forecast','—')}
-        // Confidence — wx_score 0-1 mapped to percentage with color cue
-        if(m.ct_wx_score!==undefined){
-            const conf=Math.round(m.ct_wx_score*100);
-            const el=document.getElementById('de-confidence');
-            if(el){el.textContent=conf+'%';el.style.color=conf>=70?'var(--accent-green)':conf>=40?'var(--accent-amber)':'var(--accent-red)'}
+        const fc=pick('ct_remaining_solar_kwh','forecast_solar_kwh');
+        setText('de-forecast',fc!==null?fc.toFixed(1)+' kWh':'—');
+        let wx=pick('ct_wx_score','weather_score');
+        const cEl=document.getElementById('de-confidence');
+        if(cEl){
+            if(wx!==null&&wx>=0){const conf=Math.round(wx*100);cEl.textContent=conf+'%';
+                cEl.style.color=conf>=70?'var(--accent-green)':conf>=40?'var(--accent-amber)':'var(--accent-red)'}
+            else{cEl.textContent='—';cEl.style.color=''}
         }
-        // Target / Floor / Peak Reserve / Solar Refill Credit
-        if(m.ct_target_soc!==undefined)setText('de-target',m.ct_target_soc.toFixed(0)+'%');
-        if(m.ct_floor_pct!==undefined)setText('de-floor',m.ct_floor_pct.toFixed(0)+'%');
-        // Peak Reserve: show effective vs raw if discounted
-        if(m.ct_effective_peak_need_pct!==undefined&&m.ct_peak_need_pct!==undefined){
-            const eff=m.ct_effective_peak_need_pct,raw=m.ct_peak_need_pct;
-            setText('de-peak-reserve',eff.toFixed(0)+'% (raw '+raw.toFixed(0)+'%)');
-        }else if(m.ct_peak_need_pct!==undefined){
-            setText('de-peak-reserve',m.ct_peak_need_pct.toFixed(0)+'%');
-        }
-        // Solar Refill Credit — new field; show 0% if not present (old engine)
-        if(m.ct_solar_refill_pct!==undefined){
-            const credit=m.ct_solar_refill_pct;
-            const el=document.getElementById('de-refill');
-            if(el){el.textContent=credit.toFixed(0)+'%';el.style.color=credit>0?'var(--accent-green)':'var(--text-muted)'}
-        }else{setText('de-refill','—')}
-        // Hours to Peak
-        if(m.hours_to_peak!==undefined&&m.hours_to_peak!==null){
-            setText('de-hours-peak',parseFloat(m.hours_to_peak).toFixed(1)+'h');
-        }else{setText('de-hours-peak','—')}
-        // Forecast source
-        if(m.ct_forecast_source){setText('de-source',m.ct_forecast_source)}
+        const tgt=pick('ct_target_soc','eb_target_pct','morning_ceiling_pct');
+        setText('de-target',tgt!==null?tgt.toFixed(0)+'%':'—');
+        const fl=pick('ct_floor_pct')??num(d.reserve_pct);
+        setText('de-floor',fl!==null?fl.toFixed(0)+'%':'—');
+        const eff=pick('ct_effective_peak_need_pct'),raw=pick('ct_peak_need_pct'),needKwh=pick('peak_need_kwh');
+        if(eff!==null&&raw!==null)setText('de-peak-reserve',eff.toFixed(0)+'% (raw '+raw.toFixed(0)+'%)');
+        else if(raw!==null)setText('de-peak-reserve',raw.toFixed(0)+'%');
+        else if(needKwh!==null)setText('de-peak-reserve',needKwh.toFixed(1)+' kWh need');
+        else setText('de-peak-reserve','—');
+        const credit=pick('ct_solar_refill_pct');
+        const rEl=document.getElementById('de-refill');
+        if(rEl){if(credit!==null){rEl.textContent=credit.toFixed(0)+'%';rEl.style.color=credit>0?'var(--accent-green)':'var(--text-muted)'}else{rEl.textContent='—';rEl.style.color=''}}
+        const htp=pick('hours_to_peak')??num(d.hours_to_peak);
+        setText('de-hours-peak',htp!==null?htp.toFixed(1)+'h':'—');
+        const src=m.ct_forecast_source||m.forecast_source;
+        if(src)setText('de-source',src);
+        const card=document.getElementById('de-forecast');
+        if(card){const box=card.closest('.bstat-card')||card.parentElement.parentElement;
+            if(box)box.title=(d.override&&d.override.active?'Override active ('+d.override.mode+'); engine not deciding. ':'')+
+                'Last decision '+(d.timestamp||'')+': '+(d.reason||'')}
     }catch(e){/* silent — card stays at last values */}
 }
 
@@ -4358,20 +4347,44 @@ function anRenderDecisions(decisions) {
         return;
     }
 
-    let lastMode = null;
+    // Mode comes from the "Action:" line logged right after each decision
+    // (the decision text alone doesn't say which mode was chosen). Older API
+    // responses without Action lines fall back to matching the text.
+    const MODES = {
+        TOU: ['an-dec-tou', 'TOU', 'an-dec-tou-row'],
+        SC:  ['an-dec-sc',  'SC',  'an-dec-sc-row'],
+        EB:  ['an-dec-eb',  'EB',  'an-dec-eb-row'],
+    };
+    const modeFromAction = msg => {
+        if (/backup mode|emergency_backup/i.test(msg)) return 'EB';
+        if (/self_consumption/i.test(msg)) return 'SC';
+        if (/time_of_use/i.test(msg)) return 'TOU';
+        return null;
+    };
+    const modeFromText = detail => {
+        if (/Self.Consumption|self_consumption/i.test(detail)) return 'SC';
+        if (/BACKUP|Emergency|emergency_backup/i.test(detail)) return 'EB';
+        return 'TOU';
+    };
     const rows = [];
     decisions.forEach(d => {
+        if (/^Action:/.test(d.message)) {
+            const last = rows[rows.length - 1];
+            const mode = modeFromAction(d.message);
+            if (last && !last.fromAction && mode) { last.mode = mode; last.fromAction = true; }
+            return;
+        }
         const m = d.message.match(/Decision:\s*\[v\d+\s+(P\d+)\]\s*(.*)/);
         if (m) {
-            const priority = m[1];
-            const detail = m[2];
-            let modeClass = 'an-dec-tou', modeLabel = 'TOU', rowClass = 'an-dec-tou-row';
-            if (/Self.Consumption|self_consumption/i.test(detail)) { modeClass = 'an-dec-sc'; modeLabel = 'SC'; rowClass = 'an-dec-sc-row'; }
-            else if (/BACKUP|Emergency|emergency_backup|TOU-B/i.test(detail)) { modeClass = 'an-dec-eb'; modeLabel = 'EB'; rowClass = 'an-dec-eb-row'; }
-            const isChange = modeLabel !== lastMode;
-            lastMode = modeLabel;
-            rows.push({ time: d.timestamp.substring(5, 16).replace('T',' '), priority, detail, modeClass, modeLabel, rowClass, isChange });
+            rows.push({ time: d.timestamp.substring(5, 16).replace('T',' '), priority: m[1],
+                        detail: m[2], mode: modeFromText(m[2]), fromAction: false });
         }
+    });
+    let lastMode = null;
+    rows.forEach(r => {
+        [r.modeClass, r.modeLabel, r.rowClass] = MODES[r.mode];
+        r.isChange = r.modeLabel !== lastMode;
+        lastMode = r.modeLabel;
     });
 
     el.innerHTML = rows.map(d => {

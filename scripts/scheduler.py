@@ -96,6 +96,23 @@ def run_script(script_name: str, description: str):
     return run_script_with_args(script_name, [], description)
 
 
+def _error_summary(stderr: str, max_lines: int = 3, max_chars: int = 300) -> list:
+    """Last useful lines of a failed script's stderr.
+
+    For a traceback: the innermost 'File ...' frame and the exception line.
+    Otherwise: the last few non-empty lines. Each line is capped at max_chars.
+    """
+    lines = [l.rstrip() for l in stderr.strip().splitlines() if l.strip()]
+    if not lines:
+        return []
+    if any(l.startswith('Traceback (most recent call last)') for l in lines):
+        frames = [l.strip() for l in lines if l.lstrip().startswith('File "')]
+        picked = ([frames[-1]] if frames else []) + [lines[-1].strip()]
+    else:
+        picked = [l.strip() for l in lines[-max_lines:]]
+    return [l[:max_chars] for l in picked]
+
+
 def run_script_with_args(script_name: str, args: list, description: str,
                          timeout: int = 300):
     """Run a Python script with optional arguments and log the result."""
@@ -126,7 +143,11 @@ def run_script_with_args(script_name: str, args: list, description: str,
         else:
             log(f"FAIL {description}: Failed (exit code {result.returncode})")
             if result.stderr.strip():
-                log(f"  -> Error: {result.stderr.strip()[:200]}")
+                # The cause is at the END of stderr (a traceback's last lines, or
+                # the last message after INFO noise); the first 200 characters
+                # used to show only "Traceback (most recent call last):".
+                for line in _error_summary(result.stderr):
+                    log(f"  -> Error: {line}")
             elif result.stdout.strip():
                 # Some scripts print errors to stdout
                 last_line = result.stdout.strip().split('\n')[-1]
@@ -787,6 +808,14 @@ def write_override(data: dict):
     OVERRIDE_FILE.parent.mkdir(parents=True, exist_ok=True)
     with open(OVERRIDE_FILE, 'w') as f:
         json.dump(data, f, indent=2)
+    # An override start, end or expiry changes the aGate mode outside the engine.
+    # Clear the engine's re-issue cooldown so its next decision is sent even when
+    # it matches the engine's last switch (12-02: EB override cancelled 4 min after
+    # an engine TOU switch; "time_of_use already sent" left the aGate in EB).
+    try:
+        (OVERRIDE_FILE.parent / "last_mode_switch.txt").unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def read_override() -> dict:
@@ -1131,12 +1160,36 @@ def settings_recommendations_payload():
         cap = settings.get('battery.capacity_kwh')
         count = settings.get('battery.count')
         if cap and count:
-            expected = count * 13.6
-            if abs(cap - expected) > 0.5:
+            try:
+                from system_profile import APOWER_KWH_PER_UNIT_RANGE as _rng, measured_capacity_kwh
+            except Exception:
+                _rng, measured_capacity_kwh = (12.5, 15.5), None
+            per_unit = cap / count
+            if not (_rng[0] <= per_unit <= _rng[1]):
                 add('warning', 'capacity_mismatch',
                     f'battery.capacity_kwh ({cap}) vs battery.count ({count})',
-                    f'{count} aPower 2 units = {expected:.1f} kWh expected; '
-                    f'configured {cap} kWh. Verify which is wrong.')
+                    f'{per_unit:.1f} kWh per unit is outside the usual {_rng[0]}–{_rng[1]} kWh '
+                    f'for an aPower (original 13.6 kWh rated; aPower 2 15 kWh rated, about '
+                    f'14.2 kWh usable). Verify the count or the capacity.')
+            meas = measured_capacity_kwh() if measured_capacity_kwh else None
+            if meas:
+                diff = (cap - meas['kwh']) / meas['kwh'] * 100.0
+                detail = (f"Your battery delivered {meas['kwh']} kWh per 100% SOC over "
+                          f"{meas['n']} evenings (range {meas['low']}–{meas['high']}); "
+                          f"configured {cap} kWh.")
+                if diff > 5:
+                    add('warning', 'capacity_measured',
+                        f'Configured capacity is {diff:.0f}% above what the battery delivers',
+                        detail + ' Too high makes the engine plan on energy that isn\'t '
+                        'there; set it to the measured value.')
+                elif diff < -8:
+                    add('info', 'capacity_measured',
+                        f'Configured capacity is {-diff:.0f}% below what the battery delivers',
+                        detail + ' Conservative (the engine charges a little more than '
+                        'needed); the measured value is more accurate.')
+                else:
+                    add('ok', 'capacity_measured',
+                        f'Battery capacity matches measured ({meas["kwh"]} kWh)', detail)
 
         # --- solar capacity semantics (battery-connected only) ---
         solar_cap = settings.get('solar.capacity_kw')
@@ -1221,6 +1274,8 @@ class APIHandler(BaseHTTPRequestHandler):
             self._get_log_entries('scheduler')
         elif path.startswith('/api/intelligence-logs'):
             self._get_log_entries('intelligence')
+        elif path == '/api/engine-metrics':
+            self._get_engine_metrics()
         elif path.startswith('/api/chart-data'):
             self._get_chart_data()
         elif path.startswith('/api/decision-log'):
@@ -1517,6 +1572,21 @@ class APIHandler(BaseHTTPRequestHandler):
             self._json_response(400, {'error': 'Invalid JSON'})
         except Exception as e:
             log(f"  Override error: {e}")
+            self._json_response(500, {'error': str(e)})
+
+    def _get_engine_metrics(self):
+        """Latest engine decision snapshot (written by smart_decision each cycle)."""
+        try:
+            p = OVERRIDE_FILE.parent / 'engine_metrics.json'
+            if not p.exists():
+                self._json_response(200, {'available': False})
+                return
+            with open(p) as f:
+                snap = json.load(f)
+            snap['available'] = True
+            snap['override'] = read_override()
+            self._json_response(200, snap)
+        except Exception as e:
             self._json_response(500, {'error': str(e)})
 
     def _cancel_override(self):
@@ -1839,7 +1909,10 @@ class APIHandler(BaseHTTPRequestHandler):
             if filt == 'all':
                 where = date_clause
             else:
-                where = f"{date_clause} AND message LIKE '%Decision:%'"
+                # Action: lines carry the mode actually chosen (the Decision:
+                # text alone doesn't say it; the dashboard pairs them)
+                where = (f"{date_clause} AND (message LIKE '%Decision:%' "
+                         f"OR message LIKE 'Action:%')")
 
             rows = db_mod.query(
                 f"SELECT timestamp, message FROM intelligence_log "
