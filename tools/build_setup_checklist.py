@@ -88,8 +88,17 @@ SECTIONS = [
                 'and by Modbus.',
            where="Your router's list of connected devices / DHCP clients; look for the FranklinWH "
                  'or aGate entry. Give it a DHCP reservation in the router so the address never '
-                 'changes. A wired (Ethernet) aGate is more reliable than Wi-Fi. If you leave it '
-                 'blank, the review\'s Test button searches your network for the aGate.'),
+                 'changes. A wired (Ethernet) aGate is more reliable than Wi-Fi. If it is not in the '
+                 'list at all, it may be on cellular only: connect it to your network in the '
+                 'FranklinWH app first. If you leave the IP blank, the review\'s Test button '
+                 'searches your network for the aGate.'),
+      dict(id='fwh_tariff', label='FranklinWH app tariff set as required?', tag='R', kind='yesno',
+           keys=[],
+           what='The engine uses Time-of-Use as its "hold" mode (solar charges the battery, the '
+                'grid runs the house) and does all the timing itself. An installer\'s rate-period '
+                'schedule makes the aGate do something different each time the engine picks TOU.',
+           where='FranklinWH app: Settings, then Tariff Settings. One period, 12:00 AM to 12:00 AM, '
+                 'every day, every month, mode "aPower charges from solar".'),
       dict(id='local_on', label='Local connection turned on?', tag='RC', kind='yesno',
            keys=['local.enabled'],
            what='The automation reads the aGate and changes modes directly over your home '
@@ -119,8 +128,9 @@ SECTIONS = [
            where='FranklinWH app device list, or your installation paperwork.'),
       dict(id='bat_model', label='Battery model', tag='R', kind='choice',
            choices=['aPower (original)', 'aPower 2', 'Not sure'], keys=['battery.capacity_kwh'],
-           what='Sets usable capacity per unit (aPower 2 is 13.6 kWh each). Total capacity is '
-                'detected; this lets you check it.',
+           what='Sets usable capacity per unit: about 14.2 kWh per aPower 2 (rated 15), 13.6 per '
+                'original aPower. After a few evenings, Configuration Health shows the value '
+                'measured from your own battery.',
            where='Unit label, installer paperwork, or the FranklinWH app device details.'),
       dict(id='app_reserve', label='Backup reserve set in the FranklinWH app (%)', tag='R',
            kind='text', keys=['battery.backup_reserve_pct'],

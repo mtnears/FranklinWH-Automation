@@ -10,18 +10,28 @@ Adaptive charging system that optimizes for Time-of-Use (TOU) electricity rates,
 
 ---
 
-## v4.7.0-beta — Configuration Review (beta branch)
+## What's New in v4.7
 
-On the `v4.7-config-review` branch, for existing installs that want to try it. New installs should stay on `main` for now.
-- A one-time guided **configuration review** moves your settings from `.env` into the app, checking each one on the way. `.env` keeps only credentials, keys and deployment values.
-- Live **Test** buttons check your aGate, Envoy, Franklin, SolarEdge, PVOutput and Weather Underground connections.
-- A backup is taken before every commit, and one click switches you back to `.env`.
+### v4.7.1 — Peak planning and first-install fixes (December 2026)
 
-The branch also replaces the fixed sunrise/sunset table with a **solar day learned from your own data**; the old table ran about 55 minutes late. A setup checklist to fill in before you start is in [docs/SETUP_CHECKLIST.pdf](docs/SETUP_CHECKLIST.pdf). Upgrade steps and details: [docs/RELEASE_NOTES_v4.7.0-beta.md](docs/RELEASE_NOTES_v4.7.0-beta.md).
+- **Peak-need planning.** The engine estimates tonight's peak use from your last 7 evenings, adjusted for the forecast temperature, and charges past the battery's 90% knee (up to 100%) when that's what it takes to get through peak.
+- **Late grid charging only when it pays.** If the cheap window is missed, the engine charges at the shoulder rate only when that beats the peak rate after battery losses; otherwise it holds for peak and takes any shortfall there.
+- **A more accurate solar forecast.** Fixes a one-hour offset in the Open-Meteo forecast, learns a per-hour correction from your own production, and falls back to other Open-Meteo servers when the main one stalls.
+- **Fixes:** the engine now restores its mode after a manual override ends; the decision log shows the mode actually chosen; battery capacity is checked against what your battery really delivers; clearer setup test messages.
+
+See [CHANGELOG.md](CHANGELOG.md) and [docs/RELEASE_NOTES_v4.7.1.md](docs/RELEASE_NOTES_v4.7.1.md).
+
+### v4.7.0 — Guided setup and local control (October 2026)
+
+- A **guided setup** in the dashboard replaces most of `.env`: `.env` keeps only credentials and keys, and everything else is entered and checked once in the app. Existing installs get a one-time configuration review that imports their `.env`.
+- **Local control:** mode switches go straight to the aGate on your network, confirmed over Modbus, with the Franklin cloud only as a fallback.
+- Live **Test** buttons for the aGate, Envoy, Franklin, SolarEdge, PVOutput and Weather Underground connections.
+
+New install? Start at [Quick Start](#quick-start-docker). Have the [Setup Checklist](docs/SETUP_CHECKLIST.pdf) ready.
 
 ---
 
-## What's New in v4.6
+## Earlier releases (v4.6)
 
 ### v4.6.2 — Charging Behavior Fixes (September 2026)
 
@@ -52,6 +62,23 @@ For full details and older releases — v4.4 (three-tier rates, per-season auto-
 ---
 
 ## Upgrading
+
+### To v4.7.1 (from v4.7.0)
+
+An in-place update; your settings and data are kept.
+
+```bash
+git pull
+docker compose build --no-cache
+docker compose down
+docker compose up -d
+```
+
+Afterwards, open **Settings → Configuration Health**: it now shows the battery capacity measured from your own evenings. If it differs from your setting, update it in the configuration review.
+
+### To v4.7 (from v4.6)
+
+Pull, rebuild and start as above, then open the dashboard and run the one-time configuration review it offers. See [docs/RELEASE_NOTES_v4.7.0.md](docs/RELEASE_NOTES_v4.7.0.md).
 
 ### To v4.6 (from v4.1+)
 
@@ -230,7 +257,7 @@ This tells the Franklin hardware to route solar production to the battery while 
 
 ### Mode Switch Verification
 
-Every mode switch command is verified against the actual hardware state via the Franklin cloud API. If the hardware doesn't confirm the change, the system retries up to 3 times with increasing delays. During peak hours and the hour before peak, hardware mode is checked every cycle to catch any desync immediately.
+Every mode switch is confirmed against the hardware: by the local connection's read-back and, when Modbus is on, the aGate's mode register. If a switch isn't confirmed, the system retries (local first, then the cloud) and raises a dashboard alert if all paths fail. During peak hours and the hour before peak, the hardware mode is checked every cycle.
 
 ---
 
@@ -238,20 +265,14 @@ Every mode switch command is verified against the actual hardware state via the 
 
 - **Docker** on an always-on device (Synology NAS, Raspberry Pi, mini PC, etc.)
 - **FranklinWH account credentials** (same as your mobile app login)
-- **A configured `.env` file** — see [.env.example](.env.example) for all options
+- **A `.env` file** with your credentials — new installs start from [.env.minimal.example](.env.minimal.example)
+- **The aGate on your home network** (Wi-Fi or Ethernet), reachable from the Docker host
 
 ### Modbus TCP (Recommended, Not Required)
 
-Modbus TCP gives you 100x faster local data collection (26ms vs 5,000ms cloud API) and works during Franklin cloud outages. If enabled, v4 uses it automatically for monitoring while the cloud API handles mode switching.
+Modbus TCP gives fast local readings and confirms every mode switch. Mode switches themselves go over the aGate's local connection, with the Franklin cloud as a fallback. Without Modbus the automation still works; readings come from the local connection and the cloud.
 
-Without Modbus, v4 works fine using the Franklin cloud API for everything. All the same decisions are made; you just don't get the speed benefits.
-
-To enable: contact your installer or Franklin support and request Modbus be enabled for SPAN panel integration. Then add to your `.env`:
-```env
-MODBUS_ENABLED=true
-MODBUS_HOST=192.168.x.x   # Your aGate's IP address
-MODBUS_PORT=502
-```
+To enable: ask your installer or Franklin support to enable Modbus TCP (often described as the SPAN panel integration). Then turn Modbus on and enter the aGate IP in the guided setup's Connection step and press **Test**. The aGate must be on your home network for this to work.
 
 See [MODBUS_REGISTER_MAP.md](docs/MODBUS_REGISTER_MAP.md) for the full register reference.
 
@@ -260,46 +281,27 @@ See [MODBUS_REGISTER_MAP.md](docs/MODBUS_REGISTER_MAP.md) for the full register 
 ## Quick Start (Docker)
 
 ```bash
-# 1. Clone and configure
+# 1. Clone
 git clone https://github.com/mtnears/FranklinWH-Automation.git
 cd FranklinWH-Automation
-cp .env.example .env
-nano .env   # Set your credentials, battery config, TOU schedule
 
-# 2. Build and start
+# 2. Create .env (required: compose will not start without it)
+cp .env.minimal.example .env
+nano .env
+
+# 3. Build and start
 docker compose build --no-cache
 docker compose up -d
-
-# 3. Open the dashboard
-# http://your-server-ip:8100
-
-# 4. Watch the logs
-docker logs -f franklin-automation
 ```
 
-You should see `FranklinWH Automation Scheduler` in the startup banner and decision lines like:
-```
-Decision: TIME_OF_USE mode ([v4 P8] No peak approaching — TOU default) via MODBUS+ENPHASE [v4]
-```
+In `.env`, replace the template values for `FRANKLIN_USERNAME`, `FRANKLIN_PASSWORD` and `FRANKLIN_GATEWAY_ID` (the aGate serial in the Franklin app), and add your solar array's login or API key if you have one (see the comments in the file). In nano, save with **Ctrl+O, Enter** and exit with **Ctrl+X**. If you change `.env` later, apply it with `docker compose up -d --force-recreate` (a plain restart keeps the old values).
 
-### Required `.env` Settings
+Then open `http://your-server-ip:8100` and follow the **Setup is not complete** banner through the guided setup. Until you commit it, the engine only observes.
 
-```env
-FRANKLIN_USERNAME=your_email
-FRANKLIN_PASSWORD=your_password
-FRANKLIN_GATEWAY_ID=your_gateway_id
-BATTERY_CAPACITY_KWH=13.6        # Your total battery capacity
-
-# TOU schedule (adjust to your utility)
-PEAK_START_HOUR=17
-PEAK_END_HOUR=20
-PEAK_DAYS=weekdays
-
-# v4 engine
-ADAPTIVE_ENGINE_ENABLED=true
-```
-
-See [.env.example](.env.example) for all options including weather, solar arrays, SolarEdge panel monitoring, dynamic pricing, Modbus, telemetry, and the new `TAPER_CEILING_PCT` tuning variable.
+**Before you start:**
+- **Set the Franklin app tariff** as described in [Required: TOU Tariff Configuration](#required-tou-tariff-configuration). The engine depends on it.
+- **The aGate must be on your home network** (Wi-Fi or Ethernet), not cellular only. If it doesn't appear in your router's client list, connect it in the Franklin app first. The local connection and Modbus only work on the network.
+- Full walkthrough: [docs/DOCKER_INSTALLATION.md](docs/DOCKER_INSTALLATION.md).
 
 ---
 

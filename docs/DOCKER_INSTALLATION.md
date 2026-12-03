@@ -52,11 +52,17 @@ FRANKLIN_GATEWAY_ID=your_gateway_id
 TZ=America/Los_Angeles
 ```
 
+Replace every template value (`your_email@example.com`, `your_gateway_id_here` ...): a value left as the template counts as not set. In nano, save with **Ctrl+O, Enter** and exit with **Ctrl+X**. If you edit `.env` after the containers are running, apply it with `docker compose up -d --force-recreate`; a plain restart keeps the old values.
+
 If you have solar, add the array's login or API key under its own ID (`SOLAR_ARRAY_HOUSE_EMAIL` / `_PASSWORD` for Enphase, `SOLAR_ARRAY_<ID>_API_KEY` for SolarEdge); the setup shows a card for each ID. Keys for optional features (Weather Underground, PVOutput, SolarEdge portal) go in the same file; the template lists them.
 
 **Have ready for the guided setup** (it will not save until these are entered): your site's latitude and longitude, the number of batteries and their total capacity (detected automatically when the aGate is reachable), how your exports are credited, each solar array's type, size and connection details, and your rate plan: the seasons, each season's prices, and the time windows when each price applies. Everything is on your electricity bill and your utility's published rate schedule; the Setup Checklist (`docs/SETUP_CHECKLIST.pdf`, also linked from the dashboard) lists each item and where to find it.
 
 Until the setup is committed the engine observes only and changes no battery modes.
+
+**Two things to do in the Franklin app first:**
+1. **Put the aGate on your home network** (Wi-Fi or Ethernet). Some systems are installed on cellular only; they show in the Franklin app but not in your router's client list, and the local connection and Modbus can't reach them. Give the aGate a fixed (reserved) IP in your router.
+2. **Set the tariff the engine expects:** Settings → Tariff Settings → one period, **12:00 AM to 12:00 AM, every day, every month**, mode **"aPower charges from solar"**. The engine uses Time-of-Use as its "hold" mode (solar charges the battery, the grid runs the house) and does all the timing itself; an installer's rate-period schedule makes the aGate do something different each time the engine selects TOU. See [Required: TOU Tariff Configuration](../README.md#required-tou-tariff-configuration).
 
 > **Upgrading from v4.6 or earlier?** Keep your existing `.env` (the full template is still `.env.example`) and `data/rate_schedule.json`; the configuration review imports them. See [CONFIGURATION_REFERENCE.md](CONFIGURATION_REFERENCE.md) for the legacy variables.
 
