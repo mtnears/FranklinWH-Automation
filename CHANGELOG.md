@@ -4,6 +4,34 @@ All notable changes to FranklinWH Battery Automation.
 
 ---
 
+## v4.7.1 — December 2026
+
+Engine planning from November's testing, plus fixes found on the first fresh install of v4.7 (an NEM 3.0 export system on PG&E E-ELEC).
+
+**Engine**
+- **Peak-need planning.** Tonight's peak use is estimated as the mean of the last 7 evenings' peak-window load, plus 0.5 kWh per °F of heating (below 62 °F) or cooling (above 72 °F) demand compared with those evenings, plus a 3 kWh margin. When that need doesn't fit between the reserve and the taper ceiling, grid charging continues past the 90% knee, up to 100%. The charge-time estimate uses the slower above-knee rate (4.5 kW), so those charges start earlier, and above-knee charging stops when the cheap window ends. Backtest Oct 15 – Nov 18 (Ken's system): grid use during peak 17.5 → 9.2 kWh. Live Nov 20 – Dec 1: 4.0 → 1.5 kWh/day; the remaining shortfall is on evenings that use more than the battery holds.
+- **Late grid charging only when it pays.** Once the cheap window before peak has passed, Emergency Backup starts (or continues) only when the current rate ÷ 0.90 round-trip efficiency is below the peak rate. On PG&E winter rates it isn't (EV2-A 39.4¢ → 43.8¢ vs 41.1¢; E-ELEC 29.9¢ → 33.2¢ vs 32.1¢), so the engine holds in TOU and takes any shortfall at peak; in summer the late charge still runs. Previously "charging urgently" bought partial-peak energy at a loss.
+- **The engine restores its mode after a manual override ends.** Override start, end and expiry now clear the mode-switch cooldown. Before, cancelling an Emergency Backup override within 10 minutes of an engine switch to TOU left the aGate in Backup: the engine wanted TOU, found "time_of_use already sent", and skipped it.
+- **Continuous-target no longer drains before today's peak** toward a target computed from tomorrow's forecast once today's solar has started.
+- **P5 curtailment safety net** fires only on a real surplus (solar above home load), not on any solar above 0.1 kW at 95% SOC.
+
+**Solar forecast**
+- **One-hour offset fixed** (all installs, all year). Open-Meteo's hourly radiation is the mean of the preceding hour; it was filed under the following hour, so the whole forecast ran an hour late.
+- **Learned per-hour calibration.** The forecast is the raw Open-Meteo value times a factor per standard-time hour, learned from the last 7 usable days of actual production (Enphase readings, or the aGate's solar reading on installs without Enphase). It replaces the weather-score × yesterday correction, which counted cloud cover twice. Oct–Nov backtest, error in solar remaining between 1 pm and 4 pm: 1.76 → 1.04 kWh (Oct), 1.35 → 0.79 kWh (Nov).
+- **Open-Meteo resilience.** 10 s timeout, then the same request through Open-Meteo's other API servers when the main one stalls (logged as a warning, "served by fallback"). A cache bug that overwrote the previous day's forecast is fixed.
+- The forecast request also returns the evening temperature used by peak-need planning.
+
+**Setup and dashboard**
+- **Decision Engine card** (#28) reads a per-cycle snapshot from the engine (`/api/engine-metrics`) and shows both engine paths. It no longer stays blank on the grid-charging path, during overrides, or once the metrics line scrolls out of the recent log.
+- **Decision log** shows the mode actually chosen (from each decision's Action line). Partial-peak SC and Backup decisions were labelled TOU.
+- **Battery capacity:** Configuration Health and the review show the capacity measured from your own evenings (energy delivered ÷ SOC drop; Ken's 2 × aPower 2 measure 28.2 kWh against 30 rated). The check that expected 13.6 kWh per unit now accepts 12.5–15.5 kWh per unit; the default stays a conservative 27.2.
+- **Rate plan:** the plan's export flags follow the Billing step's export compensation (a plan saved in the editor was always marked non-export); a rate-history row applies only within the season it was entered for (#31: a Summer row overrode Winter prices; CARE rows still apply); the review warns when `rate_schedule.json` was edited after the plan was saved and offers to re-import it (#31); each season has its own **+ time window** button; PG&E E-ELEC and EV2-A templates with 2026 prices.
+- **Setup messages:** template values in `.env` count as not set; the FranklinWH test explains a missing or wrong gateway ID instead of "AssertionError 181"; connection tests mention an aGate on cellular only; a compass-bearing azimuth (e.g. 170 from permit paperwork) is flagged with the converted value; the Connection step and the Setup Checklist include the required FranklinWH app tariff and the aGate network requirement.
+- **Collector failures log the cause** (the traceback's last frame and exception), not the first 200 characters of stderr.
+- **Docs:** README quick start for v4.7 (the `.env` copy step, nano save/exit, `--force-recreate` after editing `.env`); install guide covers the Franklin tariff and network requirements; taper ceiling described as the EB hard limit at the battery's charge-rate knee.
+
+---
+
 ## v4.7.0 — October 2026
 
 New installs are configured in the dashboard (guided setup); v4.7 leaves beta and merges to `main`. No change to how the engine decides.
