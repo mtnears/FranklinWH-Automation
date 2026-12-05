@@ -706,6 +706,7 @@ def analyze_enphase_array(array_id):
     # Enphase threshold — lower than SolarEdge since these are smaller panels
     # and the system is roof-mounted (more shading potential)
     ENPHASE_MIN_DAILY_MAX_W = 100  # Panel should hit at least 100W peak on a good day
+    ENPHASE_MIN_PRODUCTION_DAYS = 3  # Days with production needed before rating
     
     for date_str, panels in sorted(daily_history.items()):
         if not isinstance(panels, dict):
@@ -732,6 +733,19 @@ def analyze_enphase_array(array_id):
     
     if not panel_stats:
         logger.info("No Enphase panel data found in daily history")
+        return {}
+
+    # A new install (or a run of dark days) has too few production days to
+    # judge: every panel would fail the good-days test and show as an alert.
+    # Wait until at least ENPHASE_MIN_PRODUCTION_DAYS days had any panel
+    # above the threshold.
+    production_days = sum(
+        1 for panels in daily_history.values() if isinstance(panels, dict) and any(
+            isinstance(st, dict) and st.get("max_watts_today", 0) >= ENPHASE_MIN_DAILY_MAX_W
+            for st in panels.values()))
+    if production_days < ENPHASE_MIN_PRODUCTION_DAYS:
+        logger.info(f"Enphase {array_id}: {production_days} production day(s) in history, "
+                    f"need {ENPHASE_MIN_PRODUCTION_DAYS} — skipping until there is more")
         return {}
     
     # Calculate per-panel averages and ratios
