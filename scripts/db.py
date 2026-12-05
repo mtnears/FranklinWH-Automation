@@ -149,7 +149,7 @@ CREATE TABLE IF NOT EXISTS modbus_raw_readings (
 CREATE TABLE IF NOT EXISTS solaredge_readings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     timestamp TEXT NOT NULL,
-    site_id TEXT NOT NULL DEFAULT '1241660',
+    site_id TEXT NOT NULL DEFAULT '',
     serial_number TEXT NOT NULL,
     inverter TEXT,
     inverter_sn TEXT,
@@ -171,7 +171,7 @@ CREATE TABLE IF NOT EXISTS solaredge_inverter_readings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     timestamp TEXT NOT NULL,
     inverter_id TEXT NOT NULL,
-    site_id TEXT NOT NULL DEFAULT '1241660',
+    site_id TEXT NOT NULL DEFAULT '',
 
     -- AC output
     ac_power_w REAL,
@@ -1013,7 +1013,7 @@ class _Store:
 
     def solaredge_reading(self, *,
                           serial_number: str,
-                          site_id: str = '1241660',
+                          site_id: str = '',
                           inverter: str = None,
                           inverter_sn: str = None,
                           string: str = None,
@@ -1042,7 +1042,7 @@ class _Store:
 
     def solaredge_inverter_reading(self, *,
                                     inverter_id: str,
-                                    site_id: str = '1241660',
+                                    site_id: str = '',
                                     ac_power_w: float = None,
                                     ac_energy_wh: float = None,
                                     ac_voltage_v: float = None,

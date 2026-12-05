@@ -189,12 +189,13 @@ def collect_solaredge(test_mode=False, force=False):
     import urllib.parse
     import urllib.error
 
-    site_id = settings.raw('SOLAREDGE_SITE_ID',
-               settings.raw('SOLAR_ARRAY_BARN_SITE_ID', '1241660'))
+    import panel_specs
+    se_id = panel_specs.first_array('solaredge', 'barn')
+    site_id = panel_specs.site_id(se_id)
     api_key = os.environ.get('SOLAREDGE_API_KEY',
-               os.environ.get('SOLAR_ARRAY_BARN_API_KEY', ''))
-    if not api_key:
-        log.info("No SolarEdge API key configured, skipping")
+               os.environ.get(f'SOLAR_ARRAY_{se_id.upper()}_API_KEY', ''))
+    if not api_key or not site_id:
+        log.info("No SolarEdge site ID / API key configured, skipping")
         return []
 
     devices = []

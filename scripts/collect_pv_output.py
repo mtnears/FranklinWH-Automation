@@ -56,16 +56,15 @@ MAX_ROWS = 50
 # Automatic catch-up window. Longer gaps need an explicit --from/--to run.
 CATCHUP_DAYS = 30
 
-KNOWN_SYSTEMS = {
-    '104523': ('barn', 'Barn'),
-    '110645': ('house', 'House'),
-}
-
-
-def get_system_info(system_id, index):
-    if system_id in KNOWN_SYSTEMS:
-        return KNOWN_SYSTEMS[system_id]
-    return (f'system_{index + 1}', f'System {index + 1} ({system_id})')
+def get_system_info(entry, index):
+    """A PVOutput system entry is '<system id>' or '<system id>:<array id>'
+    (e.g. 104523:barn), so its rows land under the array it watches.
+    Returns (system_id, array_slug, display_name)."""
+    sid, _, aid = str(entry).partition(':')
+    sid, aid = sid.strip(), aid.strip().lower()
+    if aid:
+        return sid, aid, aid.title()
+    return sid, f'system_{index + 1}', f'System {index + 1} ({sid})'
 
 
 def last_stored_date(array_id):
@@ -202,8 +201,8 @@ def main():
     yesterday = today - timedelta(days=1)
 
     success = True
-    for i, system_id in enumerate(SYSTEM_IDS):
-        file_slug, display_name = get_system_info(system_id, i)
+    for i, entry in enumerate(SYSTEM_IDS):
+        system_id, file_slug, display_name = get_system_info(entry, i)
         if args.date_from:
             # Explicit backfill, split into MAX_ROWS-day chunks.
             start = datetime.strptime(args.date_from, '%Y-%m-%d')

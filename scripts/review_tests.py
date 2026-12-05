@@ -2,7 +2,7 @@
 """
 review_tests.py — live connection tests for the configuration review (v4.7)
 
-    python3 review_tests.py '{"test": "modbus", "host": "192.168.5.149"}'
+    python3 review_tests.py '{"test": "modbus", "host": "192.168.1.50"}'
 
 Prints one JSON line: {"ok": bool, "message": str, "ms": int}.
 Run by scheduler.py (POST /api/v1/review/test) in a subprocess with a hard
@@ -234,7 +234,11 @@ def t_solaredge_site(a):
     logging.disable(logging.WARNING)
     import collect_solaredge_modbus as sem
     parts, bad = [], 0
-    for inv in sem.load_inverters():
+    invs = sem.load_inverters()
+    if not invs:
+        raise RuntimeError(msg + ' Modbus is on but no inverters are set '
+                                 '(Integrations: SolarEdge Modbus inverters).')
+    for inv in invs:
         d = sem.read_inverter(inv)
         if not d:
             bad += 1
@@ -258,7 +262,8 @@ def t_pvoutput(a):
     if not ids:
         raise ValueError('No PVOutput system IDs set')
     out, bad = [], []
-    for sid in ids:
+    for entry in ids:
+        sid = str(entry).partition(':')[0].strip()   # '<id>' or '<id>:<array>'
         r = requests.get('https://pvoutput.org/service/r2/getsystem.jsp', timeout=TIMEOUT,
                          headers={'X-Pvoutput-Apikey': key, 'X-Pvoutput-SystemId': str(sid)})
         if r.status_code == 200:

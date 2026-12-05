@@ -1848,11 +1848,12 @@ class APIHandler(BaseHTTPRequestHandler):
                 date_params
             )
 
+            import panel_specs
             enphase = db_mod.query(
                 "SELECT timestamp, inverter_sum_w, meter_w, curtailed_w "
                 "FROM enphase_readings "
-                f"WHERE {date_clause} AND array_id = 'house' ORDER BY timestamp",
-                date_params
+                f"WHERE {date_clause} AND array_id = ? ORDER BY timestamp",
+                list(date_params) + [panel_specs.first_array('enphase', 'house')]
             )
 
             weather = db_mod.query(

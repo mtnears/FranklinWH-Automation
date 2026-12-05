@@ -46,7 +46,16 @@ CSV_FILE = LOG_DIR / "modbus_register_log.csv"
 CONSOLE_LOG = LOG_DIR / "modbus_register_logger.log"
 
 # aGate connection
-AGATE_IP = os.getenv("AGATE_IP", "192.168.5.149")
+def _configured_modbus_host():
+    """The aGate address from the app's settings (no built-in default)."""
+    try:
+        import settings
+        return settings.raw('MODBUS_HOST', '') or ''
+    except Exception:
+        return ''
+
+
+AGATE_IP = os.getenv("AGATE_IP") or _configured_modbus_host()
 AGATE_PORT = int(os.getenv("AGATE_PORT", "502"))
 
 # SunSpec model base addresses (discovered from aGate)
@@ -492,6 +501,8 @@ def main():
     parser.add_argument("--no-csv", action="store_true", help="Skip CSV logging (console only)")
     parser.add_argument("--debug", action="store_true", help="Dump raw registers on first read")
     args = parser.parse_args()
+    if not args.ip:
+        sys.exit("No aGate address: pass --ip, set AGATE_IP, or set modbus.host")
     
     if args.quick:
         args.interval = 3

@@ -2,11 +2,11 @@
 """
 SolarEdge Inverter-Level Collector (Modbus TCP)
 ================================================
-Reads both barn SolarEdge inverters directly over local SunSpec Modbus TCP
+Reads the SolarEdge array's inverters directly over local SunSpec Modbus TCP
 and writes:
 
   1. SQLite: solaredge_inverter_readings  (per-inverter, every cycle)
-  2. JSON:   data/solar_barn.json + web/solar_barn.json  (dashboard Solar Arrays tab)
+  2. JSON:   data/solar_<array>.json + web/solar_<array>.json  (Solar Arrays tab)
 
 This replaces the cloud-portal path (collect_solaredge_panels.py) that broke
 when SolarEdge changed portal auth. It restores live barn production for the
@@ -26,9 +26,8 @@ ENERGY NOTE:
   energy is derived from the delta vs the first reading of the day in the DB,
   with a reset guard (negative delta -> treated as 0 for that day).
 
-Inverter identity (confirmed against the SolarEdge portal Inverter Power chart):
-  192.168.5.121  SE11400H  "Inverter 1"  (higher producer)
-  192.168.5.122  SE7600H   "Inverter 2"  (lower producer)
+Inverters come from the solaredge.modbus_inverters setting (Integrations
+step of the setup); there are no built-in defaults.
 
 Usage:
     python3 collect_solaredge_modbus.py            # single read
@@ -36,10 +35,9 @@ Usage:
     python3 collect_solaredge_modbus.py --loop --interval 300
 
 Environment Variables:
-    SOLAREDGE_SITE_ID            Portal site id (default 1241660)
-    SOLAREDGE_MODBUS_INVERTERS   Override inverter list, comma-separated:
+    SOLAREDGE_SITE_ID            Portal site id (else the SolarEdge array's Site ID)
+    SOLAREDGE_MODBUS_INVERTERS   Inverter list, comma-separated (required):
                                  "Name:ip:port:unit,Name:ip:port:unit"
-                                 (default: the two barn inverters below)
     WEB_DIR                      Dashboard web dir (default <project>/web)
 """
 
@@ -47,6 +45,7 @@ import argparse
 import json
 import logging
 import os
+import panel_specs
 import settings
 import signal
 import sys
@@ -94,20 +93,17 @@ else:
 # Configuration
 # =============================================================================
 
-SITE_ID = settings.raw('SOLAREDGE_SITE_ID', '1241660')
-
-# Default barn inverters. Each: (name, ip, port, unit, model)
-_DEFAULT_INVERTERS = [
-    {'name': 'Inverter 1', 'ip': '192.168.5.121', 'port': 1502, 'unit': 1, 'model': 'SE11400H'},
-    {'name': 'Inverter 2', 'ip': '192.168.5.122', 'port': 1502, 'unit': 1, 'model': 'SE7600H'},
-]
+SE_ARRAY_ID = panel_specs.first_array('solaredge', 'barn')
+SITE_ID = panel_specs.site_id(SE_ARRAY_ID)
 
 
 def load_inverters() -> list:
-    """Inverter list from SOLAREDGE_MODBUS_INVERTERS env override, else defaults."""
-    raw = settings.raw('SOLAREDGE_MODBUS_INVERTERS', '').strip()
+    """Inverter list from the solaredge.modbus_inverters setting (no defaults)."""
+    raw = (settings.raw('SOLAREDGE_MODBUS_INVERTERS', '') or '').strip()
     if not raw:
-        return list(_DEFAULT_INVERTERS)
+        log.warning("SolarEdge Modbus is on but no inverters are set "
+                    "(setup: Integrations, SolarEdge Modbus inverters)")
+        return []
     out = []
     for i, part in enumerate(raw.split(',')):
         bits = [b.strip() for b in part.split(':')]
@@ -118,7 +114,7 @@ def load_inverters() -> list:
         port = int(bits[2]) if len(bits) > 2 and bits[2] else 1502
         unit = int(bits[3]) if len(bits) > 3 and bits[3] else 1
         out.append({'name': name, 'ip': ip, 'port': port, 'unit': unit, 'model': ''})
-    return out or list(_DEFAULT_INVERTERS)
+    return out
 
 
 # SunSpec inverter operating-state enum (model 101/102/103 I_Status)
@@ -460,8 +456,8 @@ def build_dashboard_json(readings: list, ok_count: int, total_count: int) -> dic
     return {
         'timestamp': now.isoformat(),
         'timestamp_epoch': epoch,
-        'array_id': 'barn',
-        'array_name': 'Barn',
+        'array_id': SE_ARRAY_ID,
+        'array_name': panel_specs.array_name(SE_ARRAY_ID),
         'array_type': 'solaredge',
         'gateway': {
             'ip': 'modbus',
@@ -500,7 +496,8 @@ def build_dashboard_json(readings: list, ok_count: int, total_count: int) -> dic
 def write_dashboard_json(output: dict):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     WEB_DIR.mkdir(parents=True, exist_ok=True)
-    for path in [DATA_DIR / 'solar_barn.json', WEB_DIR / 'solar_barn.json']:
+    fname = f'solar_{SE_ARRAY_ID}.json'
+    for path in [DATA_DIR / fname, WEB_DIR / fname]:
         try:
             with open(path, 'w') as f:
                 json.dump(output, f, indent=2)
@@ -509,7 +506,7 @@ def write_dashboard_json(output: dict):
     log.info(
         f"Dashboard JSON: {output['summary']['active_count']}/"
         f"{output['summary']['panel_count']} inverters active, "
-        f"{output['summary']['total_watts']}W total → solar_barn.json"
+        f"{output['summary']['total_watts']}W total → {fname}"
     )
 
 
@@ -519,6 +516,10 @@ def write_dashboard_json(output: dict):
 
 def collect_once() -> dict:
     inverters = load_inverters()
+    if not inverters:
+        return {'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'), 'ok': 0,
+                'total': 0, 'total_kw': 0, 'today_kwh': 0, 'inverters': [],
+                'collection_status': 'not_configured'}
     ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
     readings = []
@@ -563,8 +564,9 @@ def collect_once() -> dict:
         for d in readings
     ]
     log.info(
-        f"Barn: {dashboard['summary']['total_kw']}kW total | "
-        + " | ".join(parts) if parts else "Barn: no inverters reachable"
+        f"{panel_specs.array_name(SE_ARRAY_ID)}: {dashboard['summary']['total_kw']}kW total | "
+        + " | ".join(parts) if parts
+        else f"{panel_specs.array_name(SE_ARRAY_ID)}: no inverters reachable"
     )
 
     return {
@@ -624,7 +626,7 @@ def main():
         result = collect_once()
         if args.json:
             print(json.dumps(result, indent=2, default=str))
-        if result['ok'] == 0:
+        if result['ok'] == 0 and result.get('collection_status') != 'not_configured':
             sys.exit(1)
 
     log.info("Done.")

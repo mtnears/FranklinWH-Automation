@@ -54,7 +54,16 @@ except ImportError:
 # =============================================================================
 # CONFIGURATION
 # =============================================================================
-AGATE_IP = os.environ.get("AGATE_IP", "192.168.5.149")
+def _configured_modbus_host():
+    """The aGate address from the app's settings (no built-in default)."""
+    try:
+        import settings
+        return settings.raw('MODBUS_HOST', '') or ''
+    except Exception:
+        return ''
+
+
+AGATE_IP = os.environ.get("AGATE_IP") or _configured_modbus_host()
 MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 
 FRANKLIN_USER = os.environ.get("FRANKLIN_USERNAME", "")
@@ -291,6 +300,8 @@ def collect_one(modbus_only=False):
 
 
 def main():
+    if not AGATE_IP:
+        sys.exit("No aGate address: set AGATE_IP or modbus.host")
     parser = argparse.ArgumentParser(
         description="Collect Modbus vs Cloud API data to CSV"
     )

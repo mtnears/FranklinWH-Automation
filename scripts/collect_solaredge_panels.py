@@ -37,12 +37,13 @@ Usage:
     python3 collect_solaredge_panels.py --json        # Output JSON to stdout
 
 Environment Variables:
-    SOLAREDGE_SITE_ID       - Site ID (default: 1241660)
+    SOLAREDGE_SITE_ID       - Site ID (or the SolarEdge array's Site ID; no default)
     SOLAREDGE_USERNAME      - Portal login email
     SOLAREDGE_PASSWORD      - Portal login password
 """
 
 import os
+import panel_specs
 import settings
 import sys
 import json
@@ -105,23 +106,13 @@ LAYOUT_CACHE_MAX_AGE = 86400
 PORTAL_BASE = "https://monitoring.solaredge.com"
 
 # ──────────────────────────────────────────────────────────────────────
-# Panel specifications — LG LG355S2W-A5 (from installation plans)
+# Panel specs are per-array settings (panel_specs.py, v4.7.1). Only the
+# SolarEdge hardware constant stays here.
 # ──────────────────────────────────────────────────────────────────────
-PANEL_SPEC = {
-    "model": "LG LG355S2W-A5",
-    "nameplate_w": 355,           # STC rated power (W)
-    "ptc_w": 321.9,               # CEC PTC rating (W) - more realistic
-    "module_efficiency_pct": 17.1, # Module efficiency (%)
-    "optimizer_efficiency": 0.988, # SolarEdge P-400 optimizer (98.8%)
-    "inverter_efficiency": 0.992,  # SolarEdge SE7600H/SE11400H (99.2%)
-    "total_panels": 60,
-    "install_date": "2019-05-07",  # From permit plans
-    "tilt_deg": 10,                # Array tilt (degrees)
-    "azimuth_deg": 230,            # Array azimuth (degrees, 180=south)
-    # LG warranty degradation schedule
-    "degradation_year1_pct": 2.0,  # -2% first year
-    "degradation_annual_pct": 0.5, # -0.5%/yr after year 1
-}
+OPTIMIZER_EFFICIENCY = 0.988   # SolarEdge P-series power optimizer, generic
+
+SE_ARRAY_ID = panel_specs.first_array('solaredge', 'barn')
+PANEL_SPEC = panel_specs.get_spec(SE_ARRAY_ID)   # None when not configured
 
 # Health status thresholds (percentage of peer average)
 HEALTH_THRESHOLDS = {
@@ -152,12 +143,11 @@ def get_config():
     """Get configuration from environment."""
     load_env()
     return {
-        "site_id": settings.raw("SOLAREDGE_SITE_ID",
-                   settings.raw("SOLAR_ARRAY_BARN_SITE_ID", "1241660")),
+        "site_id": panel_specs.site_id(SE_ARRAY_ID),
         "username": os.environ.get("SOLAREDGE_USERNAME", ""),
         "password": os.environ.get("SOLAREDGE_PASSWORD", ""),
         "api_key": os.environ.get("SOLAREDGE_API_KEY",
-                   os.environ.get("SOLAR_ARRAY_BARN_API_KEY", "")),
+                   os.environ.get(f"SOLAR_ARRAY_{SE_ARRAY_ID.upper()}_API_KEY", "")),
         "modbus_enabled": settings.raw("SOLAREDGE_MODBUS_ENABLED", "").strip().lower()
                           in ("1", "true", "yes", "on"),
     }
@@ -463,31 +453,13 @@ def get_current_site_power(site_id, api_key):
 # ──────────────────────────────────────────────────────────────────────
 
 def calc_panel_age_years():
-    """Calculate panel age in fractional years from install date."""
-    install = datetime.strptime(PANEL_SPEC["install_date"], "%Y-%m-%d").date()
-    today = date.today()
-    delta = today - install
-    return delta.days / 365.25
+    """Panel age in years from the array's install date (0 when not set)."""
+    return panel_specs.age_years(PANEL_SPEC) if PANEL_SPEC else 0.0
 
 
 def calc_expected_degradation_pct():
-    """
-    Calculate expected cumulative degradation based on LG warranty schedule.
-    Year 1: -2%, then -0.5%/yr thereafter.
-    Returns degradation as decimal (e.g., 0.956 means 4.4% degraded).
-    """
-    age_years = calc_panel_age_years()
-
-    if age_years <= 0:
-        return 1.0
-    elif age_years <= 1.0:
-        # Proportional year-1 degradation
-        return 1.0 - (PANEL_SPEC["degradation_year1_pct"] / 100.0 * age_years)
-    else:
-        year1_factor = 1.0 - (PANEL_SPEC["degradation_year1_pct"] / 100.0)
-        additional_years = age_years - 1.0
-        annual_factor = 1.0 - (PANEL_SPEC["degradation_annual_pct"] / 100.0 * additional_years)
-        return year1_factor * annual_factor
+    """Expected fraction of rated output left (1.0 when specs are not set)."""
+    return panel_specs.degradation_factor(PANEL_SPEC) if PANEL_SPEC else 1.0
 
 
 def calc_expected_daily_wh(peak_sun_hours):
@@ -501,9 +473,11 @@ def calc_expected_daily_wh(peak_sun_hours):
     """
     degradation = calc_expected_degradation_pct()
     # PTC watts, adjusted for degradation and optimizer efficiency
-    effective_w = (PANEL_SPEC["ptc_w"]
+    if not PANEL_SPEC:
+        return 0.0
+    effective_w = (panel_specs.rated_w(PANEL_SPEC)
                    * degradation
-                   * PANEL_SPEC["optimizer_efficiency"])
+                   * OPTIMIZER_EFFICIENCY)
     return effective_w * peak_sun_hours
 
 
@@ -544,7 +518,8 @@ def analyze_health(optimizers):
     """
     age_years = calc_panel_age_years()
     degradation_factor = calc_expected_degradation_pct()
-    degraded_ptc_w = PANEL_SPEC["ptc_w"] * degradation_factor
+    degraded_ptc_w = (panel_specs.rated_w(PANEL_SPEC) * degradation_factor
+                      if PANEL_SPEC else None)
 
     # ── Group optimizers by string and inverter ──
     by_string = {}   # "Inverter 1 / String 1.0" -> [opt, ...]
@@ -648,20 +623,8 @@ def analyze_health(optimizers):
                            if array_avg_lifetime > 0 else 0)
 
     summary = {
-        "panel_spec": {
-            "model": PANEL_SPEC["model"],
-            "nameplate_w": PANEL_SPEC["nameplate_w"],
-            "ptc_w": PANEL_SPEC["ptc_w"],
-            "install_date": PANEL_SPEC["install_date"],
-            "age_years": round(age_years, 2),
-            "tilt_deg": PANEL_SPEC["tilt_deg"],
-            "azimuth_deg": PANEL_SPEC["azimuth_deg"],
-        },
-        "degradation": {
-            "expected_factor": round(degradation_factor, 4),
-            "expected_pct_remaining": round(degradation_factor * 100, 1),
-            "degraded_ptc_w": round(degraded_ptc_w, 1),
-        },
+        "panel_spec": panel_specs.spec_summary(PANEL_SPEC) or None,
+        "degradation": panel_specs.degradation_summary(PANEL_SPEC) or None,
         "array_stats": {
             "avg_today_wh": round(array_avg_today, 1),
             "avg_lifetime_wh": round(array_avg_lifetime, 1),
@@ -785,13 +748,16 @@ def collect(config):
     # Fetch energy by explicit date range. DAY is fatal; the wider ranges are
     # best-effort so a slow/failed lifetime call never blocks the live grid.
     today = date.today()
-    install = datetime.strptime(PANEL_SPEC["install_date"], "%Y-%m-%d").date()
     ranges = {
         "DAY":   (today, today),
         "WEEK":  (today - timedelta(days=6), today),
         "MONTH": (today.replace(day=1), today),
-        "ALL":   (install, today),
     }
+    # Lifetime needs a start date: the install date when set, else skipped
+    # (best-effort like WEEK/MONTH; lifetime ratios then fall back to zero)
+    if PANEL_SPEC:
+        install = datetime.strptime(PANEL_SPEC["install_date"], "%Y-%m-%d").date()
+        ranges["ALL"] = (install, today)
 
     energy = {}
     colors = {}
@@ -1135,8 +1101,8 @@ def save_dashboard_json(data, config, daily_history=None):
             "max_today_watts": dh.get("max_watts_today", 0),
             "samples_today": samples,
             "avg_today_watts": avg_today,
-            "manufacturer": "LG Solar",
-            "model": PANEL_SPEC["model"],
+            "manufacturer": "",
+            "model": (PANEL_SPEC or {}).get("model") or "",
             "optimizer": True,
             "parent_inverter": opt.get("inverter_sn", ""),
             "parent_name": opt.get("inverter", ""),
@@ -1179,8 +1145,8 @@ def save_dashboard_json(data, config, daily_history=None):
     dashboard_data = {
         "timestamp": now.isoformat(),
         "timestamp_epoch": epoch,
-        "array_id": "barn",
-        "array_name": "Barn",
+        "array_id": SE_ARRAY_ID,
+        "array_name": panel_specs.array_name(SE_ARRAY_ID),
         "array_type": "solaredge",
         "gateway": {
             "ip": "cloud",
@@ -1216,21 +1182,21 @@ def save_dashboard_json(data, config, daily_history=None):
     }
 
     # Write to both data/ and web/
-    barn_data = DATA_DIR / "solar_barn.json"
-    barn_web = WEB_DIR / "solar_barn.json"
+    barn_data = DATA_DIR / f"solar_{SE_ARRAY_ID}.json"
+    barn_web = WEB_DIR / f"solar_{SE_ARRAY_ID}.json"
 
     barn_data.write_text(json.dumps(dashboard_data, indent=2))
     barn_web.write_text(json.dumps(dashboard_data, indent=2))
 
-    logger.info(f"Dashboard JSON: solar_barn.json updated ({len(inverters)} panels, "
+    logger.info(f"Dashboard JSON: solar_{SE_ARRAY_ID}.json updated ({len(inverters)} panels, "
                 f"real serial numbers)")
 
 
 def print_health_report(data):
     """Print a formatted health report for --test mode."""
     h = data["health"]
-    ps = h["panel_spec"]
-    deg = h["degradation"]
+    ps = h["panel_spec"] or {}
+    deg = h["degradation"] or {}
     stats = h["array_stats"]
     hc = h["health_counts"]
 
@@ -1239,10 +1205,12 @@ def print_health_report(data):
     print(f"  {data['timestamp'][:19]}")
     print(f"{'=' * 80}")
 
-    print(f"\n  Panel: {ps['model']}  |  {ps['nameplate_w']}W nameplate  |  {ps['ptc_w']}W PTC")
-    print(f"  Install: {ps['install_date']}  |  Age: {ps['age_years']:.1f} years")
-    print(f"  Array: {ps['tilt_deg']}deg tilt, {ps['azimuth_deg']}deg azimuth (ground mount)")
-    print(f"  Degradation: {deg['expected_pct_remaining']}% remaining -> {deg['degraded_ptc_w']}W effective PTC")
+    if ps:
+        print(f"\n  Panel: {ps['model']}  |  {ps['nameplate_w']:g}W nameplate  |  {ps.get('ptc_w') or '--'}W PTC")
+        print(f"  Install: {ps['install_date']}  |  Age: {ps['age_years']:.1f} years")
+        print(f"  Degradation: {deg['expected_pct_remaining']}% remaining -> {deg['degraded_ptc_w']}W effective")
+    else:
+        print(f"\n  Panel specs not set for array '{SE_ARRAY_ID}' (setup: Solar arrays card)")
 
     print(f"\n  {'-' * 76}")
     print(f"  ARRAY STATISTICS")
@@ -1332,7 +1300,7 @@ def store_to_db(data):
         db_store.solaredge_reading(
             timestamp=ts,
             serial_number=opt["serial_number"],
-            site_id=data.get("site_id", "1241660"),
+            site_id=data.get("site_id", ""),
             inverter=opt.get("inverter"),
             inverter_sn=opt.get("inverter_sn"),
             string=opt.get("string"),
@@ -1357,6 +1325,11 @@ def main():
     args = parser.parse_args()
 
     config = get_config()
+
+    if not config["site_id"]:
+        logger.error(f"No SolarEdge site ID for array '{SE_ARRAY_ID}' "
+                     f"(setup: Solar arrays card, Site ID)")
+        sys.exit(1)
 
     if not config["username"] or not config["password"]:
         logger.error("Portal credentials not configured.")

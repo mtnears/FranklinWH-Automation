@@ -147,7 +147,7 @@ class ModbusDiscovery:
     """Reads system configuration and live data from the aGate via Modbus TCP.
 
     Usage:
-        discovery = ModbusDiscovery('192.168.5.149')
+        discovery = ModbusDiscovery('192.168.1.50')   # your aGate's address
 
         # One-time: discover system parameters
         info = discovery.discover_system()
@@ -479,7 +479,9 @@ if __name__ == '__main__':
     )
 
     # Get host from args or environment
-    host = sys.argv[1] if len(sys.argv) > 1 else os.environ.get('MODBUS_HOST', '192.168.5.149')
+    host = sys.argv[1] if len(sys.argv) > 1 else os.environ.get('MODBUS_HOST', '')
+    if not host:
+        sys.exit("Usage: modbus_discovery.py <aGate host> [port]  (or set MODBUS_HOST)")
     port = int(sys.argv[2]) if len(sys.argv) > 2 else int(os.environ.get('MODBUS_PORT', '502'))
 
     print(f"\n{'=' * 60}")

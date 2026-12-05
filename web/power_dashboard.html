@@ -1515,8 +1515,12 @@ function renderSolar(d){
     let activeUPs=[];
     
     // Check if health report has per-array data
-    const hrArrayKey=(aid==='barn'||d.array_type==='solaredge')?'barn':'house';
-    const hrArray=solHealthReport&&solHealthReport.summary&&solHealthReport.summary.arrays?solHealthReport.summary.arrays[hrArrayKey]:null;
+    // Health report sections are keyed by array ID (v4.7.1); reports from
+    // older builds used 'barn' for SolarEdge and 'house' for Enphase
+    const hrArrays=solHealthReport&&solHealthReport.summary&&solHealthReport.summary.arrays?solHealthReport.summary.arrays:null;
+    const isSE=d.array_type==='solaredge';
+    const hrArrayKey=(hrArrays&&hrArrays[aid])?aid:(isSE?'barn':'house');
+    const hrArray=hrArrays?hrArrays[hrArrayKey]:null;
     
     if(hrArray&&hrArray.health_counts){
         // Use health report data
@@ -1537,10 +1541,9 @@ function renderSolar(d){
         
         // Get underperformers for this array from health report
         const allUPs=solHealthReport.underperformers||[];
-        const arrayString=(hrArrayKey==='barn')?null:'Enphase';
         activeUPs=allUPs.filter(u=>{
-            if(hrArrayKey==='house')return u.string==='Enphase';
-            return u.string!=='Enphase';
+            if(isSE)return u.string!=='Enphase';
+            return u.string==='Enphase'&&(!u.array||u.array===aid);
         });
     }else{
         // Fallback to real-time data

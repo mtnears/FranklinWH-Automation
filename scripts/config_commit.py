@@ -40,7 +40,7 @@ import os
 import re
 import sqlite3
 import threading
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -61,6 +61,13 @@ _lock = threading.Lock()
 
 _TIME_RE = re.compile(r'^([01]\d|2[0-3]):[0-5]\d$')
 _HOST_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9.\-]*$')
+# Panel-spec numbers on an array card: config_json name -> (min, max, label)
+_ARRAY_SPEC_FLOATS = {
+    'panel_w': (1, 1000, 'panel STC rating'),
+    'panel_ptc_w': (1, 1000, 'panel PTC rating'),
+    'degradation_y1_pct': (0, 10, 'year-1 warranty loss'),
+    'degradation_annual_pct': (0, 5, 'annual warranty loss'),
+}
 
 
 class CommitRefused(Exception):
@@ -599,6 +606,25 @@ def build_plan(edits: Dict[str, Any], choices: Dict[str, str]) -> Dict[str, Any]
                     v = f
                 except ValueError:
                     errors.append(f"{card['title']} — AC capacity {v!r} must be a number of kW")
+                    continue
+            if name in _ARRAY_SPEC_FLOATS and v is not None:
+                lo, hi, label = _ARRAY_SPEC_FLOATS[name]
+                try:
+                    f = float(v)
+                    if not lo <= f <= hi:
+                        raise ValueError
+                    v = f
+                except ValueError:
+                    errors.append(f"{card['title']} — {label} {v!r} must be a number "
+                                  f"from {lo:g} to {hi:g}")
+                    continue
+            if name == 'install_date' and v is not None:
+                try:
+                    if datetime.strptime(str(v), '%Y-%m-%d').date() > date.today():
+                        raise ValueError
+                except ValueError:
+                    errors.append(f"{card['title']} — install date {v!r} must be a past "
+                                  f"date as YYYY-MM-DD")
                     continue
             if name == 'ip' and v is not None and not _HOST_RE.match(str(v)):
                 errors.append(f"{card['title']} — gateway IP {v!r} is not an IP address or host name")

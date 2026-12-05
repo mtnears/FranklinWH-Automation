@@ -326,7 +326,8 @@ REGISTRY: List[Entry] = [
        category='features', help='Upload daily production to PVOutput.org.'),
     _e('pvoutput.system_ids', ('PVOUTPUT_SYSTEM_IDS',), SETTING, 'list', '', 'H',
        category='pvoutput', required_if='features.pvoutput',
-       help='PVOutput system IDs, one per array.'),
+       help='PVOutput system IDs, one per array. Add :<array id> to file a system '
+            'under its array (e.g. 104523:barn); without it rows go under system_N.'),
     _e(None, ('PVOUTPUT_API_KEY',), SECRET, section='H', required_if='features.pvoutput',
        help='PVOutput API key.'),
     _e('features.solaredge_panel_monitoring', ('SOLAREDGE_PANEL_MONITORING',), SETTING, 'bool',
@@ -336,9 +337,9 @@ REGISTRY: List[Entry] = [
        category='solaredge',
        help='Read the SolarEdge inverters locally over SunSpec Modbus TCP.'),
     _e('solaredge.modbus_inverters', ('SOLAREDGE_MODBUS_INVERTERS',), SETTING, 'str', '', 'H',
-       category='solaredge', optional=True, advanced=True,
-       help='Inverter list override: name:ip[:port[:unit[:model]]], comma-separated. '
-            'Blank uses the built-in list.'),
+       category='solaredge', required_if='solaredge.modbus_enabled',
+       help='The inverters to read over Modbus: name:ip[:port[:unit]], comma-separated, '
+            'e.g. Inverter 1:192.168.1.60:1502:1. Port defaults to 1502, unit to 1.'),
     _e(None, ('SOLAREDGE_USERNAME',), SECRET, section='H',
        required_if='features.solaredge_panel_monitoring', help='SolarEdge portal login.'),
     _e(None, ('SOLAREDGE_PASSWORD',), SECRET, section='H',
@@ -408,6 +409,13 @@ ARRAY_FIELDS: Dict[str, Tuple[str, str, str]] = {
     'SERIAL': (SETTING, 'cfg', 'serial'),
     'SITE_ID': (SETTING, 'cfg', 'site_id'),
     'CAPACITY_KW': (SETTING, 'col', 'capacity_kw'),
+    # Panel specs for panel-health degradation (v4.7.1; read by panel_specs.py)
+    'PANEL_MODEL': (SETTING, 'cfg', 'panel_model'),
+    'PANEL_W': (SETTING, 'cfg', 'panel_w'),
+    'PANEL_PTC_W': (SETTING, 'cfg', 'panel_ptc_w'),
+    'INSTALL_DATE': (SETTING, 'cfg', 'install_date'),
+    'DEGRADATION_Y1_PCT': (SETTING, 'cfg', 'degradation_y1_pct'),
+    'DEGRADATION_ANNUAL_PCT': (SETTING, 'cfg', 'degradation_annual_pct'),
     'EMAIL': (SECRET, 'env', 'email'),
     'PASSWORD': (SECRET, 'env', 'password'),
     'API_KEY': (SECRET, 'env', 'api_key'),

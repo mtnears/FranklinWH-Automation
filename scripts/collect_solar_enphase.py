@@ -32,6 +32,7 @@ import argparse
 import json
 import logging
 import os
+import panel_specs
 import settings
 import signal
 import sys
@@ -78,24 +79,8 @@ else:
 
 
 # =============================================================================
-# Panel Specifications & Health Thresholds
+# Panel Health Thresholds (panel specs are per-array settings: panel_specs.py)
 # =============================================================================
-
-PANEL_SPECS = {
-    'house': {
-        'model': 'Hyundai HiN-T435NF(BK)',
-        'nameplate_w': 435,
-        'ptc_w': 407.2,
-        'install_date': '2025-09-05',
-        'tilt_deg': 22,
-        'azimuth_deg': 295,
-        'microinverter': 'Enphase IQ8M-72-M-US',
-        'degradation_year1_pct': 2.0,
-        'degradation_annual_pct': 0.5,
-        'circuits': 2,
-        'panels_per_circuit': 8,
-    },
-}
 
 HEALTH_THRESHOLDS = {
     'excellent': 1.05,
@@ -436,30 +421,6 @@ def load_array_layout(cfg: dict) -> dict:
 # Panel Health Analysis
 # =============================================================================
 
-def calc_panel_age_years(install_date_str):
-    install = datetime.strptime(install_date_str, '%Y-%m-%d')
-    delta = datetime.now() - install
-    return round(delta.days / 365.25, 2)
-
-
-def calc_expected_degradation(spec):
-    age = calc_panel_age_years(spec['install_date'])
-    if age <= 0:
-        return {'age_years': 0, 'expected_pct_remaining': 100.0,
-                'effective_ptc_w': spec['ptc_w']}
-    year1_factor = 1.0 - (spec['degradation_year1_pct'] / 100)
-    if age <= 1:
-        factor = 1.0 - (spec['degradation_year1_pct'] / 100) * age
-    else:
-        additional_years = age - 1
-        factor = year1_factor * (1 - spec['degradation_annual_pct'] / 100 * additional_years)
-    return {
-        'age_years': age,
-        'expected_pct_remaining': round(factor * 100, 1),
-        'effective_ptc_w': round(spec['ptc_w'] * factor, 1),
-    }
-
-
 def classify_health(ratio):
     if ratio >= HEALTH_THRESHOLDS['excellent']:
         return 'excellent'
@@ -473,15 +434,14 @@ def classify_health(ratio):
 
 
 def analyze_health(inverter_data, array_id='house'):
-    spec = PANEL_SPECS.get(array_id)
-    if not spec:
-        return {}
-
+    """Panel-vs-panel ratings for any Enphase array; age and expected capacity
+    too when the array's panel specs are set (v4.7.1)."""
     panels = list(inverter_data.values())
     if not panels:
         return {}
 
-    degradation = calc_expected_degradation(spec)
+    spec = panel_specs.get_spec(array_id)
+    degradation = panel_specs.degradation_summary(spec)
 
     current_watts = [p.get('current_watts', 0) for p in panels]
     producing = [w for w in current_watts if w > 0]
@@ -543,12 +503,8 @@ def analyze_health(inverter_data, array_id='house'):
             })
 
     return {
-        'panel_specs': {
-            'model': spec['model'],
-            'nameplate_w': spec['nameplate_w'],
-            'ptc_w': spec['ptc_w'],
-        },
-        'degradation': degradation,
+        'panel_spec': panel_specs.spec_summary(spec) or None,
+        'degradation': degradation or None,
         'per_panel': per_panel,
         'underperformers': underperformers,
         'timestamp': datetime.now().isoformat(),

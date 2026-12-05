@@ -6,10 +6,10 @@ Analyzes per-panel health using historical data rather than point-in-time
 comparisons. Outputs solar_health_report.json for dashboard consumption.
 
 Data sources:
-  - solaredge_panel_peaks.json: lifetime peak watts, daily energy peaks, health ratios
-  - solaredge_daily_history_barn.json: daily energy per panel (2,239 days)
-  - solar_barn.json: current real-time production
-  - solar_house.json: Enphase house array (cross-array weather reference)
+  - solaredge_panel_peaks.json / solaredge_panel_history.json: per-optimizer
+    peaks and daily energy for the SolarEdge array (portal collector), if any
+  - enphase_daily_history_<array>.json: per-micro daily stats, each Enphase array
+  - Panel specs per array from the config store (panel_specs.py)
 
 Health scoring methodology:
   1. Lifetime energy comparison — panel vs string/array average lifetime Wh
@@ -30,6 +30,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from collections import defaultdict
 
+import panel_specs
+
 # ─── Configuration ───────────────────────────────────────────────────────────
 
 # Paths — adjust if running outside Docker
@@ -39,25 +41,19 @@ WEB_DIR = Path("/app/web") if Path("/app/web").exists() else Path(__file__).reso
 # Input files
 PEAKS_JSON = DATA_DIR / "solaredge_panel_peaks.json"
 DAILY_HISTORY_JSON = DATA_DIR / "solaredge_panel_history.json"
-BARN_JSON = WEB_DIR / "solar_barn.json"
-HOUSE_JSON = WEB_DIR / "solar_house.json"
 
 # Output
 HEALTH_REPORT_JSON = WEB_DIR / "solar_health_report.json"
 WATCHLIST_JSON = DATA_DIR / "solar_watchlist.json"
 
-# ─── SolarEdge Barn Configuration ────────────────────────────────────────────
-PANEL_NAMEPLATE_W = 355        # LG LG355S2W-A5
-PANEL_INSTALL_DATE = "2019-05-01"  # Approximate install
-DEGRADATION_YEAR1 = 0.02       # 2% first year
-DEGRADATION_ANNUAL = 0.005     # 0.5% per year after
-
-# ─── Enphase House Configuration ─────────────────────────────────────────────
-ENPHASE_DAILY_HISTORY_JSON = DATA_DIR / "enphase_daily_history_house.json"
-ENPHASE_HOUSE_JSON = WEB_DIR / "solar_house.json"
-ENPHASE_NAMEPLATE_W = 410      # IQ8+ microinverters, panel wattage
-ENPHASE_INSTALL_DATE = "2025-09-01"  # Approximate install
-ENPHASE_PANEL_COUNT = 16
+# ─── Arrays and panel specs (v4.7.1) ─────────────────────────────────────────
+# Which arrays exist, and each one's panel specs, come from the config store
+# (panel_specs.py). The SolarEdge per-optimizer analysis covers the first
+# SolarEdge array (the portal collector's files); every Enphase array gets
+# its own section. Without panel specs the ratings still run, only the
+# age/expected-capacity figures are left out.
+SE_ARRAY_ID = panel_specs.first_array('solaredge', 'barn')
+SE_SPEC = panel_specs.get_spec(SE_ARRAY_ID)
 
 # Watchlist — panels stay on the list even after recovery
 # confidence_score: 0-100, increases when flagged, decays when healthy
@@ -97,14 +93,13 @@ def load_json(path):
     return {}
 
 
-def expected_capacity_pct(install_date_str=PANEL_INSTALL_DATE):
-    """Calculate expected panel capacity as % of nameplate, accounting for age degradation."""
-    install = datetime.strptime(install_date_str, "%Y-%m-%d")
-    age_years = (datetime.now() - install).days / 365.25
-    if age_years <= 1:
-        return 1.0 - (DEGRADATION_YEAR1 * age_years)
-    else:
-        return (1.0 - DEGRADATION_YEAR1) - (DEGRADATION_ANNUAL * (age_years - 1))
+def expected_capacity_pct(spec=None):
+    """Expected fraction of rated output left at this age (1.0 without specs)."""
+    return panel_specs.degradation_factor(spec) if spec else 1.0
+
+
+def _age_years(spec):
+    return round(panel_specs.age_years(spec), 1) if spec else None
 
 
 def get_string_for_serial(serial, peaks_data, serial_to_string=None):
@@ -302,15 +297,16 @@ def analyze_peak_capacity(peaks_data):
     Compare each panel's historical peak watts against expected capacity.
     Returns dict of serial -> {peak_watts, expected_watts, capacity_ratio}
     """
-    expected_pct = expected_capacity_pct()
-    expected_watts = PANEL_NAMEPLATE_W * expected_pct
+    if not SE_SPEC:
+        return {}   # no panel rating to compare against; peers still compared
+    expected_pct = expected_capacity_pct(SE_SPEC)
 
     results = {}
     for sn, p in peaks_data.items():
         peak_w = p.get("peak_watts", 0)
         if peak_w > 0:
-            # Use PTC rating (321.9W) as realistic ceiling, not STC nameplate
-            ptc_adjusted = 321.9 * expected_pct
+            # PTC rating (when set) is the realistic ceiling, not STC nameplate
+            ptc_adjusted = panel_specs.rated_w(SE_SPEC) * expected_pct
             ratio = peak_w / ptc_adjusted if ptc_adjusted > 0 else 1.0
             results[sn] = {
                 "peak_watts": round(peak_w, 1),
@@ -671,7 +667,7 @@ def analyze_monthly_trends(daily_history, serial_to_string):
 
 # ─── Enphase House Array Analysis ────────────────────────────────────────────
 
-def analyze_enphase_house():
+def analyze_enphase_array(array_id):
     """
     Analyze Enphase house array health.
     
@@ -687,11 +683,11 @@ def analyze_enphase_house():
     
     Returns dict of results similar to SolarEdge format for unified reporting.
     """
-    daily_history = load_json(ENPHASE_DAILY_HISTORY_JSON)
-    house_current = load_json(ENPHASE_HOUSE_JSON)
-    
+    daily_history = load_json(DATA_DIR / f"enphase_daily_history_{array_id}.json")
+    spec = panel_specs.get_spec(array_id)
+
     if not daily_history:
-        logger.info("No Enphase daily history found — skipping house array")
+        logger.info(f"No Enphase daily history found — skipping array '{array_id}'")
         return {}
     
     logger.info(f"Enphase daily history: {len(daily_history)} days")
@@ -785,7 +781,7 @@ def analyze_enphase_house():
         
         results[serial] = {
             "serial": serial,
-            "array": "house",
+            "array": array_id,
             "string": "Enphase",
             "status": status,
             "score": round(ratio * 5, 2),
@@ -805,7 +801,7 @@ def analyze_enphase_house():
             "trend_pct": 0,
             "peak_watts": ps["max_watts_ever"],
             "peak_date": "",
-            "capacity_ratio": ps["max_watts_ever"] / ENPHASE_NAMEPLATE_W if ENPHASE_NAMEPLATE_W > 0 else 1.0,
+            "capacity_ratio": (ps["max_watts_ever"] / spec["nameplate_w"]) if spec else 1.0,
             "monthly_classification": "",
             "bad_month_count": 0,
             "cyclical_score": 0,
@@ -818,7 +814,7 @@ def analyze_enphase_house():
     for r in results.values():
         counts[r["status"]] += 1
     
-    logger.info(f"Enphase house: {len(results)} panels — "
+    logger.info(f"Enphase {array_id}: {len(results)} panels — "
                 f"{counts['excellent']} excellent, {counts['good']} good, "
                 f"{counts['fair']} fair, {counts['watch']} watch, {counts['alert']} alert")
     
@@ -923,14 +919,17 @@ def run_health_analysis():
     logger.info("Starting Solar Health Monitor analysis...")
 
     # Load data sources
+    # SolarEdge per-optimizer data exists only where the portal collector
+    # runs; without it that section is skipped and Enphase arrays still run.
     peaks = load_json(PEAKS_JSON)
-    daily_history_raw = load_json(DAILY_HISTORY_JSON)
-    barn_current = load_json(BARN_JSON)
-    house_current = load_json(HOUSE_JSON)
+    daily_history_raw = load_json(DAILY_HISTORY_JSON) if peaks else {}
+    enphase_ids = panel_specs.arrays_of_type('enphase')
 
-    if not peaks:
-        logger.error("No peaks data found — cannot run analysis")
+    if not peaks and not enphase_ids:
+        logger.info("No SolarEdge panel data and no Enphase arrays — nothing to analyze")
         return None
+    if not peaks:
+        logger.info("No SolarEdge panel data — Enphase arrays only")
 
     # Extract optimizer_map if present (optimizer_id -> serial)
     optimizer_map = {}
@@ -1035,30 +1034,31 @@ def run_health_analysis():
     status_order = {"alert": 0, "watch": 1, "fair": 2}
     underperformers.sort(key=lambda x: (status_order.get(x["status"], 9), x.get("lifetime_ratio", 1)))
 
-    # ─── Enphase House Array ─────────────────────────────────────────
-    enphase_results = analyze_enphase_house()
-    enphase_health_counts = {"excellent": 0, "good": 0, "fair": 0, "watch": 0, "alert": 0}
+    # ─── Enphase arrays ──────────────────────────────────────────────
+    all_panel_results = dict(panel_results)  # SolarEdge optimizers
     enphase_underperformers = []
-    
-    for sn, result in enphase_results.items():
-        status = result.get("status", "good")
-        enphase_health_counts[status] = enphase_health_counts.get(status, 0) + 1
-        if status in ("watch", "alert"):
-            enphase_underperformers.append({
-                "serial": sn,
-                "string": "Enphase",
-                "status": status,
-                "score": result.get("score", 3.0),
-                "lifetime_ratio": 1.0,
-                "recent_ratio": result.get("recent_ratio", 1.0),
-                "details": result.get("details", []),
-            })
-    
-    # Merge Enphase into unified panel results (prefixed to avoid serial collisions)
-    all_panel_results = dict(panel_results)  # SolarEdge barn
-    for sn, result in enphase_results.items():
-        all_panel_results[f"enphase_{sn}"] = result
-    
+    enphase_sections = {}   # array_id -> (results, health_counts)
+    for aid in enphase_ids:
+        results = analyze_enphase_array(aid)
+        counts = {"excellent": 0, "good": 0, "fair": 0, "watch": 0, "alert": 0}
+        for sn, result in results.items():
+            status = result.get("status", "good")
+            counts[status] = counts.get(status, 0) + 1
+            if status in ("watch", "alert"):
+                enphase_underperformers.append({
+                    "serial": sn,
+                    "string": "Enphase",
+                    "array": aid,
+                    "status": status,
+                    "score": result.get("score", 3.0),
+                    "lifetime_ratio": 1.0,
+                    "recent_ratio": result.get("recent_ratio", 1.0),
+                    "details": result.get("details", []),
+                })
+            # Prefixed to avoid serial collisions with SolarEdge optimizers
+            all_panel_results[f"enphase_{sn}"] = result
+        enphase_sections[aid] = (results, counts)
+
     all_underperformers = underperformers + enphase_underperformers
 
     # ─── Watchlist ─────────────────────────────────────────────────────
@@ -1087,42 +1087,49 @@ def run_health_analysis():
     # Build array-level summary
     all_lifetime_ratios = [p.get("lifetime_ratio", 1.0) for p in panel_results.values() if p.get("lifetime_wh", 0) > 0]
 
-    expected_pct = expected_capacity_pct()
+    expected_pct = expected_capacity_pct(SE_SPEC)
 
     # Combined health counts
     combined_counts = {}
     for status in ["excellent", "good", "fair", "watch", "alert"]:
-        combined_counts[status] = health_counts.get(status, 0) + enphase_health_counts.get(status, 0)
+        combined_counts[status] = health_counts.get(status, 0) + sum(
+            c.get(status, 0) for _, c in enphase_sections.values())
+
+    arrays_summary = {}
+    if panel_results:
+        arrays_summary[SE_ARRAY_ID] = {
+            "panel_count": len(panel_results),
+            "health_counts": health_counts,
+            "age_years": _age_years(SE_SPEC),
+            "model": (SE_SPEC or {}).get("model") or "",
+            "system": "SolarEdge",
+        }
+    for aid, (results, counts) in enphase_sections.items():
+        spec = panel_specs.get_spec(aid)
+        arrays_summary[aid] = {
+            "panel_count": len(results),
+            "health_counts": counts,
+            "age_years": _age_years(spec),
+            "model": ((spec or {}).get("model") or (spec or {}).get("microinverter")
+                      or "Enphase"),
+            "system": "Enphase",
+        }
 
     summary = {
         "timestamp": datetime.now().isoformat(),
         "panel_count": len(all_panel_results),
         "health_counts": combined_counts,
         "underperformer_count": len(all_underperformers),
-        "arrays": {
-            "barn": {
-                "panel_count": len(panel_results),
-                "health_counts": health_counts,
-                "age_years": round((datetime.now() - datetime.strptime(PANEL_INSTALL_DATE, "%Y-%m-%d")).days / 365.25, 1),
-                "model": "LG LG355S2W-A5",
-                "system": "SolarEdge",
-            },
-            "house": {
-                "panel_count": len(enphase_results),
-                "health_counts": enphase_health_counts,
-                "age_years": round((datetime.now() - datetime.strptime(ENPHASE_INSTALL_DATE, "%Y-%m-%d")).days / 365.25, 1),
-                "model": "Enphase IQ8+",
-                "system": "Enphase",
-            },
-        },
-        "array_age_years": round((datetime.now() - datetime.strptime(PANEL_INSTALL_DATE, "%Y-%m-%d")).days / 365.25, 1),
-        "expected_capacity_pct": round(expected_pct * 100, 1),
-        "panel_spec": {
-            "model": "LG LG355S2W-A5",
-            "nameplate_watts": PANEL_NAMEPLATE_W,
-            "ptc_watts": 321.9,
-            "install_date": PANEL_INSTALL_DATE,
-        },
+        "arrays": arrays_summary,
+        # SolarEdge array's age and expected capacity (None without its specs)
+        "array_age_years": _age_years(SE_SPEC),
+        "expected_capacity_pct": round(expected_pct * 100, 1) if SE_SPEC else None,
+        "panel_spec": ({
+            "model": SE_SPEC["model"] or "",
+            "nameplate_watts": SE_SPEC["nameplate_w"],
+            "ptc_watts": SE_SPEC["ptc_w"],
+            "install_date": SE_SPEC["install_date"],
+        } if SE_SPEC else None),
         "lifetime_spread": {
             "min_ratio": round(min(all_lifetime_ratios), 4) if all_lifetime_ratios else 0,
             "max_ratio": round(max(all_lifetime_ratios), 4) if all_lifetime_ratios else 0,
@@ -1191,7 +1198,7 @@ if __name__ == "__main__":
             ahc = arr_info.get("health_counts", {})
             total_arr = arr_info.get("panel_count", 0)
             if total_arr > 0:
-                print(f"\n  {arr_info.get('system', arr_name)} {arr_name} ({total_arr} panels, {arr_info.get('age_years', '?')}yr):")
+                print(f"\n  {arr_info.get('system', arr_name)} {arr_name} ({total_arr} panels, {arr_info.get('age_years') or '?'}yr):")
                 print(f"    🟢 {ahc.get('excellent',0)} excellent  🟢 {ahc.get('good',0)} good  "
                       f"🟡 {ahc.get('fair',0)} fair  🟠 {ahc.get('watch',0)} watch  🔴 {ahc.get('alert',0)} alert")
         
@@ -1226,5 +1233,5 @@ if __name__ == "__main__":
 
         print(f"{'='*60}\n")
     else:
-        print("Health analysis failed — check logs")
-        sys.exit(1)
+        # No SolarEdge panel data and no Enphase arrays: nothing to report
+        print("No panel data to analyze")

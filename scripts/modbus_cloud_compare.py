@@ -35,7 +35,16 @@ except ImportError:
 # =============================================================================
 # CONFIGURATION - Update these for your system
 # =============================================================================
-AGATE_IP = os.environ.get("AGATE_IP", "192.168.5.149")
+def _configured_modbus_host():
+    """The aGate address from the app's settings (no built-in default)."""
+    try:
+        import settings
+        return settings.raw('MODBUS_HOST', '') or ''
+    except Exception:
+        return ''
+
+
+AGATE_IP = os.environ.get("AGATE_IP") or _configured_modbus_host()
 MODBUS_PORT = int(os.environ.get("MODBUS_PORT", "502"))
 
 # --- Load .env file for credentials (same as smart_decision.py) ---
@@ -458,6 +467,8 @@ def main():
     args = parser.parse_args()
 
     AGATE_IP = args.agate_ip
+    if not AGATE_IP:
+        sys.exit("No aGate address: pass --agate-ip, set AGATE_IP, or set modbus.host")
 
     print(f"FranklinWH Modbus vs Cloud API Comparison")
     print(f"  aGate IP: {AGATE_IP}:{MODBUS_PORT}")

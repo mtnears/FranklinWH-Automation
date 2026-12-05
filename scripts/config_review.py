@@ -103,6 +103,29 @@ ARRAY_FIELD_LABELS = {
     'NAME': 'Name', 'TYPE': 'Type', 'MODEL': 'Model', 'IP': 'Gateway IP',
     'SERIAL': 'Gateway serial', 'SITE_ID': 'Site ID', 'CAPACITY_KW': 'AC capacity (kW)',
     'EMAIL': 'Login email', 'PASSWORD': 'Login password', 'API_KEY': 'API key',
+    'PANEL_MODEL': 'Panel model', 'PANEL_W': 'Panel rating, STC (W)',
+    'PANEL_PTC_W': 'Panel rating, PTC (W)', 'INSTALL_DATE': 'Install date (YYYY-MM-DD)',
+    'DEGRADATION_Y1_PCT': 'Warranty loss, year 1 (%)',
+    'DEGRADATION_ANNUAL_PCT': 'Warranty loss per year after (%)',
+}
+
+# Panel-spec fields: optional, shown on every array card so they can be added
+# later; numbers are floats. Panel health compares panels with each other
+# without them; with the STC rating and install date it also shows age and
+# expected capacity (v4.7.1).
+PANEL_SPEC_FIELDS = ('PANEL_MODEL', 'PANEL_W', 'PANEL_PTC_W', 'INSTALL_DATE',
+                     'DEGRADATION_Y1_PCT', 'DEGRADATION_ANNUAL_PCT')
+ARRAY_FLOAT_FIELDS = {'CAPACITY_KW': (0.1, 1000), 'PANEL_W': (1, 1000), 'PANEL_PTC_W': (1, 1000),
+                      'DEGRADATION_Y1_PCT': (0, 10), 'DEGRADATION_ANNUAL_PCT': (0, 5)}
+ARRAY_FIELD_HELP = {
+    'PANEL_MODEL': 'Optional. From the panel datasheet or the monitoring app.',
+    'PANEL_W': 'Optional. Nameplate (STC) watts per panel. With the install date this adds '
+               'age and expected capacity to panel health.',
+    'PANEL_PTC_W': 'Optional. PTC (CEC) watts per panel, closer to real output; used for '
+                   'expected watts when set.',
+    'INSTALL_DATE': 'Optional. When the panels went in (permit or interconnection date).',
+    'DEGRADATION_Y1_PCT': 'Optional. From the panel warranty; 2 when blank.',
+    'DEGRADATION_ANNUAL_PCT': 'Optional. From the panel warranty; 0.5 when blank.',
 }
 
 SCREENS = [
@@ -515,21 +538,23 @@ def review_payload() -> Dict[str, Any]:
             env_v = os.environ.get(env_name) or None
             store_v = settings._array_field_text(
                 dict(sa, config=sa['config']) if sa else None, fld) if sa else None
-            if env_v is None and store_v is None and not (sa is None or fld in required_flds):
+            if env_v is None and store_v is None and not (sa is None or fld in required_flds
+                                                          or fld in PANEL_SPEC_FIELDS):
                 continue   # optional field nobody set; new arrays show every field
-            st = _status(env_v, store_v, 'float' if fld == 'CAPACITY_KW' else 'str')
+            ftype = 'float' if fld in ARRAY_FLOAT_FIELDS else 'str'
+            vrange = ARRAY_FLOAT_FIELDS.get(fld, (None, None))
+            st = _status(env_v, store_v, ftype)
             rows.append({'kind': 'setting', 'key': f'array.{aid}.{name}', 'env_name': env_name,
                          'label': ARRAY_FIELD_LABELS[fld], 'cls': 'setting',
-                         'type': 'float' if fld == 'CAPACITY_KW' else 'str',
+                         'type': ftype,
                          'choices': ['enphase', 'solaredge'] if fld == 'TYPE' else [],
-                         'choice_labels': {}, 'help': '', 'hints': [],
+                         'choice_labels': {}, 'help': ARRAY_FIELD_HELP.get(fld, ''), 'hints': [],
                          'env': env_v, 'store': store_v, 'effective': store_v if
                          settings.authority() == 'store' else env_v,
                          'proposed': env_v if env_v is not None else store_v, 'status': st,
                          'readonly': fld == 'TYPE' and sa is not None,
                          'required_if': 'always' if fld in required_flds else '',
-                         'vmin': 0.1 if fld == 'CAPACITY_KW' else None,
-                         'vmax': 1000 if fld == 'CAPACITY_KW' else None})
+                         'vmin': vrange[0], 'vmax': vrange[1]})
             if fld in required_flds and (env_v or store_v) is None:
                 rows[-1]['hints'].append({'level': 'warn', 'text': 'Required for this array.' + (
                     ' Pick the type first; it decides which connection fields are needed.'
