@@ -826,6 +826,19 @@ class AdaptiveEngine:
                     eb_decision = self._evaluate_eb_gap(state)
                     if eb_decision:
                         return eb_decision
+                    return ct_decision
+                # CT chose SC or a hold: the EB charge deadline still outranks
+                # it. Before v4.7.1 an SC commitment returned here without the
+                # EB check, so a forecast shortfall near the cheap-window
+                # deadline went unseen until too late (friend's box 2026-12-11:
+                # SC held at 14:00 with a 10 kWh gap, EB at 14:30, 56% at peak).
+                # Only an EB start overrides CT; EB-path deferrals are discarded
+                # without leaving their bookkeeping behind.
+                saved = (self.last_decision, self.last_mode_switch, self._prior_mode_switch)
+                eb_decision = self._evaluate_eb_gap(state)
+                if eb_decision and eb_decision.mode == 'emergency_backup':
+                    return eb_decision
+                self.last_decision, self.last_mode_switch, self._prior_mode_switch = saved
                 return ct_decision
 
         eb_decision = self._evaluate_eb_gap(state)
