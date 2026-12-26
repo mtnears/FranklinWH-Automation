@@ -4,6 +4,19 @@ All notable changes to FranklinWH Battery Automation.
 
 ---
 
+## v4.7.2 — unreleased
+
+**Weather**
+- **Optional local weather API** (`weather.local_api_url`, empty by default, under Advanced). For anyone running their own weather service: it is read first for the configured station, and Weather Underground is the fallback when it fails or its reading is over 15 minutes old. With the setting empty, nothing changes. Each stored reading records its source. The contract is in `scripts/weather_source.py`.
+- **Rain is counted on the day it fell.** The first poll after midnight usually returns a reading from before it, carrying the previous day's rain total, and that was filed under the new day. Readings now go to the day they were observed, and a station that stops reporting no longer adds its last reading to the day's averages over and over.
+
+**Fixes**
+- Franklin cloud collection failures log the error type; timeouts used to log an empty reason.
+- The SolarEdge Modbus collector no longer fails when an inverter reports no AC power.
+- The Franklin app's "Customized Automation" schedule is recorded as time-of-use, which is what the aGate reports for it.
+
+---
+
 ## v4.7.1 — December 2026
 
 Engine planning from November's testing, plus fixes found on the first fresh install of v4.7 (an NEM 3.0 export system on PG&E E-ELEC).
