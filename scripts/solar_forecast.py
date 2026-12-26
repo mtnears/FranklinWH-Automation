@@ -554,6 +554,7 @@ class WeatherCalibration:
         self._db = db_module                        # db.py module (required source)
         self.wu_station_id = wu_station_id or settings.raw('WEATHER_STATION_ID', '')
         self.wu_api_key = wu_api_key or os.getenv('WEATHER_API_KEY', '')
+        self.local_api_url = settings.raw('WEATHER_LOCAL_API_URL', '') or ''
         self.house_kwp = house_kwp
         self._weather: Dict[str, dict] = {}
         self._model: Optional[dict] = None
@@ -790,51 +791,41 @@ class WeatherCalibration:
             except Exception as e:
                 logger.debug(f"DB today weather: {e}")
 
-        # Try live WU API if configured
-        if self.wu_station_id and self.wu_api_key and HAS_URLLIB:
-            live = self._fetch_wu_current()
+        # Try the live weather source if configured
+        if self.wu_station_id and (self.wu_api_key or self.local_api_url) and HAS_URLLIB:
+            live = self._fetch_current()
             if live:
                 self._weather[today] = live
                 return live
 
         return None
 
-    def _fetch_wu_current(self) -> Optional[dict]:
-        """Fetch current conditions from Weather Underground API.
+    def _fetch_current(self) -> Optional[dict]:
+        """Current conditions from the configured weather source.
 
-        Uses the same API endpoint as collect_weather_db.py.
+        Same source as collect_weather_db.py (weather_source.py).
         Returns a daily-summary-format dict for weather_score().
         """
         try:
-            url = (f"https://api.weather.com/v2/pws/observations/current"
-                   f"?stationId={self.wu_station_id}&format=json&units=e"
-                   f"&apiKey={self.wu_api_key}")
-            req = urllib.request.Request(url)
-            req.add_header('User-Agent', 'FranklinWH-Automation/4.1')
-
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode())
-
-            obs_list = data.get('observations', [])
-            if not obs_list:
+            import weather_source
+            obs = weather_source.current(self.wu_station_id, self.wu_api_key, self.local_api_url)
+            if not obs:
                 return None
-
-            obs = obs_list[0]
-            imp = obs.get('imperial', {})
 
             # Build a partial daily summary from current conditions
             # Not as good as end-of-day aggregates, but usable for scoring
-            temp = imp.get('temp', 60)
+            temp = obs['temp_f'] if obs.get('temp_f') is not None else 60
+            humidity = obs.get('humidity')
             return {
                 'temp_high': temp,              # Current temp as proxy for high
                 'temp_low': temp - 10,          # Rough estimate
-                'humidity_avg': obs.get('humidity', 50),
-                'precip_total': imp.get('precipTotal', 0) or 0,
-                'pressure_max': imp.get('pressure', 30.0) or 30.0,
-                'source': 'wu_live',
+                'humidity_avg': humidity if humidity is not None else 50,
+                'precip_total': obs.get('precip_total_in') or 0,
+                'pressure_max': obs.get('pressure_inhg') or 30.0,
+                'source': 'local_live' if obs.get('source') == 'local_api' else 'wu_live',
             }
         except Exception as e:
-            logger.debug(f"WU API fetch: {e}")
+            logger.debug(f"Current weather fetch: {e}")
             return None
 
 

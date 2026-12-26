@@ -1433,7 +1433,9 @@ def prune_old_logs(days: int = 30):
 
 def get_weather_observations_daily_agg(date_str: str, station_id: str = None) -> Optional[Dict[str, Any]]:
     """Aggregate weather_observations for a single date into daily summary format.
-    Useful for getting today's partial-day summary from raw observations."""
+    Useful for getting today's partial-day summary from raw observations.
+    A reading belongs to the day it was observed: the first poll after midnight
+    returns one from before it, with the previous day's rain total."""
     station_filter = "AND station_id = ?" if station_id else ""
     params = [date_str] + ([station_id] if station_id else [])
     rows = query(f"""
@@ -1451,9 +1453,10 @@ def get_weather_observations_daily_agg(date_str: str, station_id: str = None) ->
             MAX(uv_index) as uv_index_high,
             COUNT(*) as observation_count
         FROM weather_observations
-        WHERE date(timestamp) = ? {station_filter}
+        WHERE substr(COALESCE(NULLIF(obs_time_local, ''), timestamp), 1, 10) = ? {station_filter}
+        AND timestamp >= ? AND timestamp < date(?, '+2 days')
         AND temp_f IS NOT NULL
-    """, tuple(params))
+    """, tuple(params + [date_str, date_str]))
     if rows and rows[0].get('observation_count', 0) > 0:
         return rows[0]
     return None

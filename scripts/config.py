@@ -242,6 +242,7 @@ class Config:
     WEATHER_PROVIDER: str = field(default_factory=lambda: settings.raw('WEATHER_PROVIDER', 'wunderground'))
     WEATHER_STATION_ID: str = field(default_factory=lambda: settings.raw('WEATHER_STATION_ID', ''))
     WEATHER_API_KEY: str = field(default_factory=lambda: settings.raw('WEATHER_API_KEY', ''))
+    WEATHER_LOCAL_API_URL: str = field(default_factory=lambda: settings.raw('WEATHER_LOCAL_API_URL', ''))
     CLOUDY_THRESHOLD_PERCENT: int = field(default_factory=lambda: get_int('CLOUDY_THRESHOLD_PERCENT', 50))
     
     # ===== Solar Forecast Settings (v4.0 forecast-aware charging) =====

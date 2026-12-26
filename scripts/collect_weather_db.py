@@ -2,7 +2,8 @@
 """
 collect_weather_db.py — Weather data collector for SQLite
 
-Queries Weather Underground API every 15 minutes and stores:
+Reads the configured station every 15 minutes (weather_source.py: Weather
+Underground, or a local weather API when one is set) and stores:
   1. Raw observation → weather_observations table
   2. Updates daily aggregate → weather_daily table
 
@@ -10,6 +11,7 @@ This is the sole weather collector — collect_weather.py (CSV-based) is retired
 solar_forecast.py reads directly from these SQLite tables for calibration.
 
 Requires: WEATHER_ENABLED=true, WEATHER_STATION_ID, WEATHER_API_KEY in env/config.
+Optional: weather.local_api_url (WEATHER_LOCAL_API_URL).
 """
 
 import json
@@ -95,7 +97,8 @@ def ensure_tables():
     conn.close()
 
 
-def fetch_wu_observation():
+def fetch_observation():
+    """Current reading for the configured station (see weather_source.py)."""
     try:
         from config import config
     except ImportError:
@@ -104,55 +107,49 @@ def fetch_wu_observation():
 
     if not config.WEATHER_ENABLED:
         return None
-    if not config.WEATHER_STATION_ID or not config.WEATHER_API_KEY:
+    if not config.WEATHER_STATION_ID or not (config.WEATHER_API_KEY or config.WEATHER_LOCAL_API_URL):
         logger.warning("Weather station ID or API key not configured")
         return None
 
-    import urllib.request
-    import urllib.error
+    import weather_source
+    obs = weather_source.current(config.WEATHER_STATION_ID, config.WEATHER_API_KEY,
+                                 config.WEATHER_LOCAL_API_URL)
+    if obs:
+        obs['timestamp'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    return obs
 
-    url = (
-        f"https://api.weather.com/v2/pws/observations/current"
-        f"?stationId={config.WEATHER_STATION_ID}&format=json&units=e"
-        f"&apiKey={config.WEATHER_API_KEY}"
-    )
 
+def observation_date(obs):
+    """The day a reading belongs to: when it was observed, not when it was polled.
+
+    The first poll after midnight usually returns a reading from before it, and
+    that reading carries the previous day's rain total.
+    """
+    observed = str(obs.get('obs_time_local') or '')[:10]
     try:
-        req = urllib.request.Request(url)
-        req.add_header('User-Agent', 'FranklinWH-Automation/4.0')
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode())
+        datetime.strptime(observed, '%Y-%m-%d')
+        return observed
+    except ValueError:
+        return obs['timestamp'][:10]
 
-        obs_list = data.get('observations', [])
-        if not obs_list:
-            logger.warning("No observation data in WU response")
-            return None
 
-        obs = obs_list[0]
-        imp = obs.get('imperial', {})
-
-        return {
-            'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-            'station_id': obs.get('stationID', config.WEATHER_STATION_ID),
-            'obs_time_local': obs.get('obsTimeLocal', ''),
-            'temp_f': imp.get('temp'),
-            'heat_index_f': imp.get('heatIndex'),
-            'dewpoint_f': imp.get('dewpt'),
-            'wind_chill_f': imp.get('windChill'),
-            'humidity': obs.get('humidity'),
-            'pressure_inhg': imp.get('pressure'),
-            'wind_speed_mph': imp.get('windSpeed'),
-            'wind_gust_mph': imp.get('windGust'),
-            'wind_dir_degrees': obs.get('winddir'),
-            'precip_rate_in_hr': imp.get('precipRate'),
-            'precip_total_in': imp.get('precipTotal'),
-            'solar_radiation_wm2': obs.get('solarRadiation'),
-            'uv_index': obs.get('uv'),
-            'neighborhood': obs.get('neighborhood', ''),
-        }
+def already_stored(obs):
+    """True when this same observation is already in the database (a station that
+    stopped reporting keeps returning its last reading)."""
+    if not obs.get('obs_time_local'):
+        return False
+    try:
+        conn = sqlite3.connect(str(DB_PATH), timeout=10)
+        try:
+            return conn.execute(
+                "SELECT 1 FROM (SELECT obs_time_local FROM weather_observations "
+                "WHERE station_id=? ORDER BY timestamp DESC LIMIT 1) WHERE obs_time_local=?",
+                (obs['station_id'], obs['obs_time_local'])).fetchone() is not None
+        finally:
+            conn.close()
     except Exception as e:
-        logger.error(f"WU API error: {e}")
-        return None
+        logger.warning(f"Duplicate check failed: {e}")
+        return False
 
 
 def store_observation(obs):
@@ -167,7 +164,7 @@ def store_observation(obs):
              wind_speed_mph, wind_gust_mph, wind_dir_degrees,
              precip_rate_in_hr, precip_total_in,
              solar_radiation_wm2, uv_index, neighborhood, source)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'wu_api')
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             obs['timestamp'], obs['station_id'], obs['obs_time_local'],
             obs['temp_f'], obs['heat_index_f'],
@@ -176,6 +173,7 @@ def store_observation(obs):
             obs['wind_speed_mph'], obs['wind_gust_mph'], obs['wind_dir_degrees'],
             obs['precip_rate_in_hr'], obs['precip_total_in'],
             obs['solar_radiation_wm2'], obs['uv_index'], obs['neighborhood'],
+            obs.get('source', 'wu_api'),
         ))
         conn.commit()
         conn.close()
@@ -186,7 +184,7 @@ def store_observation(obs):
 
 
 def update_daily_aggregate(obs):
-    date_str = obs['timestamp'][:10]
+    date_str = observation_date(obs)
     station_id = obs['station_id']
 
     try:
@@ -318,16 +316,19 @@ def update_daily_aggregate(obs):
 
 def collect():
     ensure_tables()
-    obs = fetch_wu_observation()
+    obs = fetch_observation()
     if not obs:
         return False
 
+    repeat = already_stored(obs)
     ok = store_observation(obs)
     if ok:
-        update_daily_aggregate(obs)
+        if not repeat:
+            update_daily_aggregate(obs)
         temp = obs.get('temp_f', '?')
         solar = obs.get('solar_radiation_wm2', '?')
-        logger.info(f"Weather: {temp}F, solar_rad={solar}W/m², station={obs['station_id']}")
+        logger.info(f"Weather: {temp}F, solar_rad={solar}W/m², station={obs['station_id']}, "
+                    f"source={obs.get('source')}")
     return ok
 
 

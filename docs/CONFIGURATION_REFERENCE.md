@@ -424,6 +424,7 @@ On first dashboard load, a one-time popup asks if you'd like to opt in. Your cho
 | `WEATHER_PROVIDER` | `wunderground` | Weather data source |
 | `WEATHER_STATION_ID` | (required) | Personal Weather Station ID |
 | `WEATHER_API_KEY` | (required) | Weather Underground API key |
+| `WEATHER_LOCAL_API_URL` | (empty) | Optional: base address of a weather API on your own network, read first with Weather Underground as the fallback. Leave empty unless you run one (contract in `scripts/weather_source.py`) |
 | `CLOUDY_THRESHOLD_PERCENT` | `50` | Cloud cover % to trigger grid charging |
 
 Get a free API key at [wunderground.com/member/api-keys](https://www.wunderground.com/member/api-keys). Weather data is stored in SQLite and used by the solar forecast calibration model.

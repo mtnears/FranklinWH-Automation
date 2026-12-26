@@ -317,6 +317,11 @@ REGISTRY: List[Entry] = [
        help='Weather Underground PWS ID, for example KCAGEORG2. It can be your own station or any '
             'nearby public station (your key works for any station ID). Test checks the ID and '
             'reports how far the station is from your site.'),
+    _e('weather.local_api_url', ('WEATHER_LOCAL_API_URL',), SETTING, 'str', '', 'G',
+       category='weather', advanced=True,
+       help='Only if you run your own weather API on your network: its base address, for example '
+            'http://192.168.1.50:8110. Read first for the station above, with Weather Underground '
+            'as the fallback. Leave empty to use Weather Underground (almost everyone).'),
     _e(None, ('WEATHER_API_KEY',), SECRET, section='G', required_if='features.weather',
        help='weather.com API key for Weather Underground PWS data. Issued to station owners in '
             'their Weather Underground account (Member settings, API Keys). Stays in .env.'),
