@@ -625,6 +625,9 @@ _MODE_NORMALIZE_MAP = {
     'TOU-B':             'time_of_use',
     'Time of Use':       'time_of_use',
     'Time-of-Use':       'time_of_use',
+    # Franklin app name for a schedule the user edited; Modbus reports TOU for it
+    'Customized Automation': 'time_of_use',
+    'customized_automation': 'time_of_use',
     'emergency_backup':  'emergency_backup',
     'Emergency Backup':  'emergency_backup',
     'Emergency-Backup':  'emergency_backup',

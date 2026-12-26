@@ -559,7 +559,7 @@ def collect_once() -> dict:
     write_dashboard_json(dashboard)
 
     parts = [
-        f"{d['name']}={d['ac_power_w']:.0f}W "
+        f"{d['name']}={'?' if d['ac_power_w'] is None else round(d['ac_power_w'])}W "
         f"({d['status']}, {d['temperature_c']}C, {(d['ac_energy_wh'] or 0)/1000:.0f}kWh)"
         for d in readings
     ]

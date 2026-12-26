@@ -249,7 +249,7 @@ async def collect_cloud_data(test_mode=False):
             log.warning("Cloud enrichment skipped: Franklin cloud login unavailable "
                         "(local connection in use)")
             return True
-        log.error(f"Cloud API collection failed: {e}")
+        log.error(f"Cloud API collection failed: {type(e).__name__}: {e}")
         return False
 
 
