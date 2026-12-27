@@ -12,6 +12,14 @@ Adaptive charging system that optimizes for Time-of-Use (TOU) electricity rates,
 
 ## What's New in v4.7
 
+### v4.7.2 — Data collection fixes (December 2026)
+
+- Franklin cloud collection waits longer for slow replies, which used to fail about 1 time in 10.
+- Rain is counted on the day it fell; SolarEdge Modbus handles an inverter with no AC power.
+- Optional: read weather from an API on your own network, with Weather Underground as the fallback.
+
+See [docs/RELEASE_NOTES_v4.7.2.md](docs/RELEASE_NOTES_v4.7.2.md).
+
 ### v4.7.1 — Peak planning and first-install fixes (December 2026)
 
 - **Peak-need planning.** The engine estimates tonight's peak use from your last 7 evenings, adjusted for the forecast temperature, and charges past the battery's 90% knee (up to 100%) when that's what it takes to get through peak.
@@ -63,7 +71,7 @@ For full details and older releases — v4.4 (three-tier rates, per-season auto-
 
 ## Upgrading
 
-### To v4.7.1 (from v4.7.0)
+### To v4.7.2 (from v4.7.0 or v4.7.1)
 
 An in-place update; your settings and data are kept.
 
@@ -74,7 +82,7 @@ docker compose down
 docker compose up -d
 ```
 
-Afterwards, open **Settings → Configuration Health**: it now shows the battery capacity measured from your own evenings. If it differs from your setting, update it in the configuration review.
+Coming from v4.7.0, open **Settings → Configuration Health** afterwards: it now shows the battery capacity measured from your own evenings. If it differs from your setting, update it in the configuration review.
 
 ### To v4.7 (from v4.6)
 

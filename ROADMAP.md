@@ -4,26 +4,21 @@ Planned features and improvements, in rough priority order. Contributions, feedb
 
 ---
 
-## ✅ Just shipped: v4.7.0 (October 2026)
+## ✅ Just shipped: v4.7.1 and v4.7.2 (December 2026)
 
-Guided setup for new installs, a rate plan editor, and the engine running on the configuration store. See the [release notes](docs/RELEASE_NOTES_v4.7.0.md). What we most want from v4.7.0: **a few new installs going through the guided setup and telling us what was confusing or refused**. The clean-install path was verified in simulation against the maintainer's configuration; it has not yet met a stranger's house.
+Evening peak planning, a corrected and self-learning solar forecast, fixes from the first fresh install of v4.7, and more reliable data collection. See the release notes for [v4.7.1](docs/RELEASE_NOTES_v4.7.1.md) and [v4.7.2](docs/RELEASE_NOTES_v4.7.2.md). What we most want to hear: **new installs going through the guided setup, and what was confusing or refused**.
 
 ---
 
-## 🔧 In Progress: v4.7.1
+## 🔧 Next
 
 ### Dashboard alert banners
-**Priority: Medium** · optional, pluggable banners for utility outage maps and PSPS notices, NWS weather alerts, and (planned) burn-day status and nearby fire/evacuation feeds. Built on the `v4.7-alerts` branch during the v4.7 cycle; being rebased onto v4.7.0 and merged.
-
-### Decision Engine card for export users (#28)
-**Priority: Medium** · the card is blank for installs on the export path because that path emits a different metrics schema. Fix: log the CT metrics every cycle and serve them from one `/api/engine-metrics` contract.
+**Priority: Medium** · optional, pluggable banners for utility outage maps and PSPS notices, NWS weather alerts, and (planned) burn-day status and nearby fire/evacuation feeds. Built on the `v4.7-alerts` branch; still to be merged.
 
 ### Diagnostic bundle privacy
 **Priority: High** · allowlist what the bundle exports, read configuration from the store, scrub coordinates from logs, and remove the bundles still attached to old public issues.
 
 ### Smaller fixes
-- Decision-log labels: partial-peak self-consumption and EB cycles show as "TOU"; add the rate to the partial-peak text and rename post-peak.
-- The scheduler keeps only the first 200 characters of a collector's stderr, which hides the real error (seen with the Franklin cloud `get_stats` null `runtimeData` failures).
 - Telemetry: de-duplicate installs on the fleet dashboard (count unique installs, not reports) and finish the install-UUID churn cleanup.
 
 ---
