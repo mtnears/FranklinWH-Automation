@@ -64,8 +64,12 @@ def save_token(token: str):
         pass
 
 
-def make_client(username: str = None, password: str = None, gateway_id: str = None):
-    """Return a franklinwh Client pre-seeded with the saved token, or None."""
+def make_client(username: str = None, password: str = None, gateway_id: str = None,
+                timeout: float = None):
+    """Return a franklinwh Client pre-seeded with the saved token, or None.
+
+    timeout: seconds per request. None keeps the library default (5 s).
+    """
     from franklinwh import Client, TokenFetcher
     u, p, g = _creds()
     username, password, gateway_id = username or u, password or p, gateway_id or g
@@ -90,6 +94,8 @@ def make_client(username: str = None, password: str = None, gateway_id: str = No
 
     fetcher.get_token = get_token_and_save
     client = Client(fetcher, gateway_id)
+    if timeout:
+        client.session.timeout = timeout
     saved = load_token()
     if saved:
         client.token = saved

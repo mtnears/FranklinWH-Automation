@@ -71,6 +71,12 @@ def load_env():
                         os.environ[key] = value
 
 
+# get_stats() includes a request Franklin's cloud relays to the gateway. It
+# usually answers in 1-4 s but often enough takes just over 5 s, the library's
+# default limit, which failed about 1 collection in 10.
+REQUEST_TIMEOUT = 20
+
+
 async def collect_cloud_data(test_mode=False):
     """Query Franklin cloud API and store enrichment data."""
     from franklinwh import Client, TokenFetcher
@@ -87,7 +93,7 @@ async def collect_cloud_data(test_mode=False):
 
     try:
         from cloud_token import make_client, note_success
-        client = make_client(username, password, gateway_id)
+        client = make_client(username, password, gateway_id, timeout=REQUEST_TIMEOUT)
 
         stats = await client.get_stats()
         note_success(client)
